@@ -27,7 +27,7 @@ We virtualized **8–16 TB** of Fourier space into **~450 MB VRAM** (`v4 FP16 cu
 | 8 | **GPU `CUB RadixSort` Wagner + `Huber-Sieve` ($L_1$)** | `32M` Wagner round / `20–40%` outliers (`L2 BKZ` fails) | RTX 3050 | **`30.0×` vs 16-core CPU (`0.045 s`)** / **`0.29–0.83 s` SOLVED** | [`cuda/wagner_gpu_cub_radix.cu`](cuda/wagner_gpu_cub_radix.cu), [`cuda/huber_sieve_gpu.cu`](cuda/huber_sieve_gpu.cu) |
 | 9 | **ML / Robust Optimization Audit Suite** | `IRLS-Huber` ($w_i \in [0, 1]$), **Blind Multi-Divisor Router**, **GSO Controller** | CPU + GPU | **100% outlier suppression (`20–35%`)**, **SNR `16.5–19.7` blind routing**, **23s feasibility prediction** | [`audit_cli.py`](audit_cli.py) |
 
-![256-bit Phase Map](docs/charts/fig1_phase_map_256bit.png)
+![256-bit Phase Map](media/charts/fig1_phase_map_256bit.png)
 
 ---
 
@@ -73,14 +73,23 @@ python3 audit_cli.py bench cdivisor_v4_fp16_cufft
 
 ---
 
-## Documentation & Papers
+## Documentation, Scientific Paper Series & Media
 
+### User Guides
 - **User Guide & CLI Reference (RU):** [`docs/USAGE_RU.md`](docs/USAGE_RU.md)
 - **User Guide & CLI Reference (EN):** [`docs/USAGE_EN.md`](docs/USAGE_EN.md)
-- **English Technical Paper (ePrint / Conference):** [`docs/PAPER_EN.md`](docs/PAPER_EN.md)
+
+### 4-Part Scientific Paper Series (`docs/papers/`)
+1. **Paper I — Smooth `C-Divisor` Band Structure & Invisible Modular Leakage:** [`docs/papers/01_smooth_c_divisor_and_band_structure.md`](docs/papers/01_smooth_c_divisor_and_band_structure.md) *(Theorems 1–4, $N \equiv 1 \pmod{192}$, $5N - 21$, `C=24 + v4 FP16 cuFFT`, Semaev $S_3$)*
+2. **Paper II — `16 TB` Virtual `FP16 cuFFT` & `5-Bucket NVMe Streaming Wagner`:** [`docs/papers/02_memory_virtualization_16tb_fp16_cufft_wagner.md`](docs/papers/02_memory_virtualization_16tb_fp16_cufft_wagner.md) *(`71.1×` speedup, exact `L=8` law, `500k`-sig record, `LadderLeak 2%`, `Top-K` predicate, `30×` CUB Wagner)*
+3. **Paper III — `G6K` Hybrids, GPU Tensor-Core `Beam-Sieve-CVP` & Robust ML Auditing:** [`docs/papers/03_g6k_hybrids_beam_sieve_cvp_and_robust_ml.md`](docs/papers/03_g6k_hybrids_beam_sieve_cvp_and_robust_ml.md) *(Non-convex bimodal `29s`, `Beam-Sieve-CVP` `0.21s`, real `2.50`-bit `q`-ary plateau, `IRLS-Huber`, Blind Router, GSO Controller)*
+4. **Paper IV — Catalog of 12 Refuted Hypotheses & DGX Spark / FPGA Roadmap:** [`docs/papers/04_refuted_hypotheses_and_nextgen_hardware_roadmap.md`](docs/papers/04_refuted_hypotheses_and_nextgen_hardware_roadmap.md) *(Rigorous proofs of impossibility R1–R12 + quantitative DGX Spark 128 GB & FPGA scaling)*
+
+### Overview Articles & Media
+- **Unified Overview Paper (EN):** [`docs/PAPER_EN.md`](docs/PAPER_EN.md)
 - **Russian Technical Article (Habr / Conference):** [`docs/ARTICLE_RU.md`](docs/ARTICLE_RU.md)
 - **Conference Slides Outline:** [`docs/SLIDES_OUTLINE.md`](docs/SLIDES_OUTLINE.md)
-- **Publication Charts (300 DPI PNG + SVG):** [`docs/charts/`](docs/charts/)
+- **Media Assets (300 DPI PNG + SVG Charts & Live Stage Demo):** [`media/README.md`](media/README.md)
 
 ---
 
