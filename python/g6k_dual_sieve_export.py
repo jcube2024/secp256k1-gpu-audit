@@ -13,7 +13,10 @@ import sys
 import time
 import numpy as np
 
-sys.path.insert(0, "/home/jorzhik/rsztest/divisor/G6K-GPU-Tensor")
+import os
+_g6k_dir = os.environ.get("G6K_DIR", "")
+if _g6k_dir:
+    sys.path.insert(0, _g6k_dir)
 
 from fpylll import BKZ, GSO, IntegerMatrix, LLL
 from g6k import Siever, SieverParams
