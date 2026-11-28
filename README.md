@@ -53,19 +53,19 @@ Public ECDSA Signatures (t_i, u_i)  [Strictly Zero-Knowledge]
 
 ```bash
 # 1. Build all CUDA engines (default ARCH=sm_86 for RTX 30xx; override with ARCH=sm_89 / sm_90)
-make all
+make -j4 all
 
-# 2. Inspect the secp256k1 Smooth C-Divisor catalog (N±1, 5N-21, 5N+7, 6N+1)
+# 2. Generate a synthetic Zero-Knowledge (r, s, z) CSV dataset (clean / msb / bimodal / cdiv / noisy)
+python3 audit_cli.py generate --type cdiv --divisor 64 --count 160 --out test_cdiv64.csv
+
+# 3. Audit ANY (r, s, z) signature file (CSV / TXT / JSONL) — checks nonce reuse, h=1, h=2, & Smooth C-Divisors!
+python3 audit_cli.py audit --input test_cdiv64.csv --mode probe --divisors 12,24,48
+
+# 4. Run GSO-profile VRAM/solvability planning or IRLS-Huber (20-35% outliers) on an (r, s, z) file
+python3 audit_cli.py audit --input test_cdiv64.csv --mode plan --bits 3.5 --vram-gb 3.2
+
+# 5. Inspect the secp256k1 Smooth C-Divisor catalog (N±1, 5N-21, 5N+7, 6N+1)
 python3 audit_cli.py catalog
-
-# 3. Run the GSO-Profile Feasibility Controller (predicts solvability & optimal ns/VRAM in ~10-20s)
-python3 audit_cli.py plan
-
-# 4. Run the Zero-Knowledge Blind Leakage Classifier & Multi-Divisor Router
-python3 audit_cli.py probe
-
-# 5. Run Zero-Knowledge IRLS-Huber (w_i in [0, 1]) vs L2 BKZ on 20-35% outliers
-python3 audit_cli.py irls
 
 # 6. Run a full 256-bit GPU benchmark (e.g., C-Divisor + v4 FP16 cuFFT)
 python3 audit_cli.py bench cdivisor_v4_fp16_cufft
@@ -75,6 +75,8 @@ python3 audit_cli.py bench cdivisor_v4_fp16_cufft
 
 ## Documentation & Papers
 
+- **User Guide & CLI Reference (RU):** [`docs/USAGE_RU.md`](docs/USAGE_RU.md)
+- **User Guide & CLI Reference (EN):** [`docs/USAGE_EN.md`](docs/USAGE_EN.md)
 - **English Technical Paper (ePrint / Conference):** [`docs/PAPER_EN.md`](docs/PAPER_EN.md)
 - **Russian Technical Article (Habr / Conference):** [`docs/ARTICLE_RU.md`](docs/ARTICLE_RU.md)
 - **Conference Slides Outline:** [`docs/SLIDES_OUTLINE.md`](docs/SLIDES_OUTLINE.md)
