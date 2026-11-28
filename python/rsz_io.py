@@ -129,12 +129,13 @@ def generate_synthetic_rsz(
         w = csv.writer(f)
         w.writerow(["r", "s", "z"])
         for _ in range(count):
-            is_outlier = (outliers > 0.0) and (rng.random() < outliers)
+            eff_out = outliers if outliers > 0.0 else (0.25 if leak_type == "noisy" else 0.0)
+            is_outlier = (eff_out > 0.0) and (rng.random() < eff_out)
             if is_outlier or leak_type == "clean":
                 k = rng.randrange(1, N_ORDER)
                 if is_outlier:
                     n_out += 1
-            elif leak_type == "msb":
+            elif leak_type in ("msb", "noisy"):
                 k = rng.randrange(1, B_bound)
             elif leak_type == "bimodal":
                 base = 0 if (rng.getrandbits(1) == 0) else (N_ORDER >> 1)
@@ -145,12 +146,6 @@ def generate_synthetic_rsz(
                 k = (q * divisor) % N_ORDER
                 if k == 0:
                     k = divisor
-            elif leak_type == "noisy":
-                if rng.random() < (outliers if outliers > 0.0 else 0.25):
-                    k = rng.randrange(1, N_ORDER)
-                    n_out += 1
-                else:
-                    k = rng.randrange(1, B_bound)
             else:
                 raise ValueError(f"Unknown leak_type: {leak_type}")
 
