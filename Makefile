@@ -13,7 +13,11 @@ TARGETS := \
 	$(BUILD_DIR)/batched_cufft_predicate \
 	$(BUILD_DIR)/wagner_gpu_cub_radix \
 	$(BUILD_DIR)/toroidal_resnet_v3 \
-	$(BUILD_DIR)/toroidal_fourier_net
+	$(BUILD_DIR)/toroidal_fourier_net \
+	$(BUILD_DIR)/g6k_batched_cufft_solver \
+	$(BUILD_DIR)/g6k_hybrid_predicate_solver \
+	$(BUILD_DIR)/bench_csr_v4_fp16_multibatch \
+	$(BUILD_DIR)/gpu_bsgs_44bit
 
 .PHONY: all clean test
 
@@ -51,6 +55,18 @@ $(BUILD_DIR)/toroidal_resnet_v3: cuda/toroidal_resnet_v3.cu
 
 $(BUILD_DIR)/toroidal_fourier_net: cuda/toroidal_fourier_net.cu
 	$(NVCC) $(CXXFLAGS) $< -o $@ -lcublas -lsecp256k1
+
+$(BUILD_DIR)/g6k_batched_cufft_solver: cuda/g6k_batched_cufft_solver.cu
+	$(NVCC) $(CXXFLAGS) $< -o $@ -lcufft
+
+$(BUILD_DIR)/g6k_hybrid_predicate_solver: cuda/g6k_hybrid_predicate_solver.cu
+	$(NVCC) $(CXXFLAGS) $< -o $@ -lcufft
+
+$(BUILD_DIR)/bench_csr_v4_fp16_multibatch: cuda/bench_csr_v4_fp16_multibatch.cu
+	$(NVCC) $(CXXFLAGS) $< -o $@ -lcufft
+
+$(BUILD_DIR)/gpu_bsgs_44bit: cuda/gpu_bsgs_44bit.cu
+	$(NVCC) -O3 -arch=$(ARCH) $< -o $@
 
 test:
 	python3 audit_cli.py catalog

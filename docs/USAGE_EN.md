@@ -84,4 +84,16 @@ python3 audit_cli.py bench wagner_gpu_cub_radix
 
 # Toroidal ResNet v3.1 neural anomaly scanner on any (r, s, z) CSV
 ./build/toroidal_resnet_v3 examples/sample_rsz.csv 100000
+
+# Standalone v4 FP16 cuFFT (71.1x) & 44-bit GPU BSGS (0.83s) benchmarks
+./build/bench_csr_v4_fp16_multibatch
+./build/gpu_bsgs_44bit
+
+# G6K Dual-Sieve -> 4 TB CSR cuFFT hybrids (132 sigs: non-convex bimodal & 3.5-bit Stage-2 predicate)
+python3 python/g6k_nonconvex_bimodal.py && ./build/g6k_batched_cufft_solver g6k_bimodal_dump.bin
+python3 python/g6k_hybrid_35bit_predicate_export.py && ./build/g6k_hybrid_predicate_solver g6k_35bit_pred_dump.bin
+
+# Semaev S_3/S_4 X-only interval solver & Smooth C-Divisor / GLV Toolkit
+python3 s4_solver/bench_s4.py
+python3 c_divisor_toolkit/run_all_tests.py
 ```

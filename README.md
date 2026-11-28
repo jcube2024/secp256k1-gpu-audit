@@ -27,6 +27,7 @@ We virtualized **8–16 TB** of Fourier space into **~450 MB VRAM** (`v4 FP16 cu
 | 8 | **GPU `CUB RadixSort` Wagner + `Huber-Sieve` ($L_1$)** | `32M` Wagner round / `20–40%` outliers (`L2 BKZ` fails) | RTX 3050 | **`30.0×` vs 16-core CPU (`0.045 s`)** / **`0.29–0.83 s` SOLVED** | [`cuda/wagner_gpu_cub_radix.cu`](cuda/wagner_gpu_cub_radix.cu), [`cuda/huber_sieve_gpu.cu`](cuda/huber_sieve_gpu.cu) |
 | 9 | **ML / Robust Optimization Audit Suite** | `IRLS-Huber` ($w_i \in [0, 1]$), **Blind Multi-Divisor Router**, **GSO Controller** | CPU + GPU | **100% outlier suppression (`20–35%`)**, **SNR `16.5–19.7` blind routing**, **23s feasibility prediction** | [`audit_cli.py`](audit_cli.py) |
 | 10 | **Toroidal ResNet v3.1 & Toroidal Fourier Net** | VRAM-resident SiLU + Two-Phase L1 Feature Gate (`896-dim`, `cuBLAS`) on `(r,s,z)` CSV | RTX 3050 (`cuBLAS`) | **Detects 5% mid-bit & 15% odd-modulus (`s % 17 == 0`) anomalies vs BIP-62 control** | [`cuda/toroidal_resnet_v3.cu`](cuda/toroidal_resnet_v3.cu), [`cuda/toroidal_fourier_net.cu`](cuda/toroidal_fourier_net.cu) |
+| 11 | **Semaev $S_3, S_4$ Solver & `C-Divisor` / GLV Toolkit** | X-only Vieta $S_3$ + $H_C$-stream $O(W^{1/3})$ solver, 44-bit GPU BSGS (`0.83 s`), Batch-$S_3$ CUDA & GLV-HNP | RTX 3050 + CPU | **Full modular & curve-side toolkit (`run_all_tests.py` + `bench_s4.py`)** | [`s4_solver/`](s4_solver/README.md), [`c_divisor_toolkit/`](c_divisor_toolkit/README.md), [`cuda/gpu_bsgs_44bit.cu`](cuda/gpu_bsgs_44bit.cu) |
 
 ![256-bit Phase Map](media/charts/fig1_phase_map_256bit.png)
 
