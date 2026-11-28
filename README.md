@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CUDA 12.0](https://img.shields.io/badge/CUDA-12.0%2B-76B900.svg)](https://developer.nvidia.com/cuda-toolkit)
 [![Curve: secp256k1](https://img.shields.io/badge/Curve-secp256k1%20256--bit-orange.svg)](#)
-[![Zero-Knowledge Verified](https://img.shields.io/badge/Validation-100%25%20Synthetic%20ZK-brightgreen.svg)](#ethics--scope)
+[![Zero-Knowledge Verified](https://img.shields.io/badge/Validation-100%25%20Synthetic%20ZK-brightgreen.svg)](#third-party-attributions--ethics)
 
 > **All benchmarks run strictly on synthetic, Zero-Knowledge test data** generated locally to audit ECDSA implementations, hardware wallets, HSMs, and RNGs. No real-world keys or third-party addresses are targeted.
 
@@ -44,12 +44,23 @@ Public ECDSA Signatures (t_i, u_i)  [Strictly Zero-Knowledge]
         └──► python/irls_huber.py         IRLS w_i in [0, 1] outlier suppression (20–35% outliers)
                     │
                     ▼
-        Optimal CUDA GPU Engine (cuda/*)
-        ├── v4 FP16 cuFFT (8–16 TB virtual FFT in ~450 MB VRAM)
-        ├── 5-Bucket NVMe Streaming Wagner (500k -> 600M virtual pairs)
-        ├── GPU Tensor-Core Beam-Sieve-CVP (cuBLAS + 256-bit ZK predicate)
-        └── GPU L1/Huber-Sieve & CUB RadixSort Wagner
+        Optimal CUDA GPU & Curve Engines (cuda/*, s4_solver/*, c_divisor_toolkit/*)
+        ├── v4 FP16 cuFFT (8–16 TB virtual FFT in ~450 MB VRAM, 71.1× speedup)
+        ├── 5-Bucket NVMe Streaming Wagner (500k -> 600M virtual pairs, <5 GB RAM)
+        ├── GPU Tensor-Core Beam-Sieve-CVP & Patched G6K-GPU-Tensor (third_party/)
+        ├── Toroidal ResNet v3.1 & Toroidal Fourier Net (VRAM-resident 896-dim cuBLAS)
+        ├── GPU L1/Huber-Sieve & 30× GPU CUB RadixSort Wagner
+        └── Semaev S_3/S_4 X-only Interval Solver, 44-bit GPU BSGS & GLV/C-Divisor Toolkit
 ```
+
+### Repository Structure
+- `audit_cli.py` & `python/` — Unified `(r, s, z)` CLI auditor, synthetic ZK generator, Smooth `C-Divisor` catalog, Blind Multi-Divisor Router, GSO Controller, `IRLS-Huber`, and `G6K` exporters.
+- `cuda/` — All **14 standalone CUDA engines** (`make -j4 all` builds into `build/`).
+- `s4_solver/` — Semaev $S_3, S_4$ X-only Vieta + $H_C$-stream $O(W^{1/3})$ interval solver.
+- `c_divisor_toolkit/` — Smooth `C-Divisor` + GLV + Batch-$S_3$ CUDA/C++ toolkit & tests.
+- `third_party/G6K-GPU-Tensor/` — Our CUDA 12 / Python 3.12 / RTX 3050 patched `G6K-GPU-Tensor` (see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)).
+- `docs/` — 4-part scientific paper series (`docs/papers/01..04`), overview papers (`PAPER_EN.md`, `ARTICLE_RU.md`), RU/EN usage guides, and conference slides.
+- `media/` & `examples/` — 300 DPI PNG + SVG publication charts, portable live stage demo, and sample `(r, s, z)` CSV.
 
 ### Quick Start
 
