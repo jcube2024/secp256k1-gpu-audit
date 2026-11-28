@@ -148,4 +148,19 @@ python3 python/g6k_hybrid_35bit_predicate_export.py && ./build/g6k_hybrid_predic
 # Полиномы Семаева S_3, S_4 (X-only Виет, O(W^{1/3}) интервальный солвер) и C-Divisor/GLV Toolkit
 python3 s4_solver/bench_s4.py
 python3 c_divisor_toolkit/run_all_tests.py
+
+# Нейросетевой детектор аномалий Toroidal ResNet v3.1 на вашем (r, s, z) CSV
+./build/toroidal_resnet_v3 examples/sample_rsz.csv 100000
+
+# Автономный бенчмарк ускорения v4 FP16 cuFFT (71.1x) и 44-битный GPU BSGS (0.83 с)
+./build/bench_csr_v4_fp16_multibatch
+./build/gpu_bsgs_44bit
+
+# Гибрид G6K Dual-Sieve -> 4 TB CSR cuFFT (132 подписи, 4b / 3.5b + предикат / бимодальная утечка)
+python3 python/g6k_nonconvex_bimodal.py && ./build/g6k_batched_cufft_solver g6k_bimodal_dump.bin
+python3 python/g6k_hybrid_35bit_predicate_export.py && ./build/g6k_hybrid_predicate_solver g6k_35bit_pred_dump.bin
+
+# Полиномы Семаева S_3, S_4 (X-only Виет, O(W^{1/3}) интервальный солвер) и C-Divisor/GLV Toolkit
+python3 s4_solver/bench_s4.py
+python3 c_divisor_toolkit/run_all_tests.py
 ```

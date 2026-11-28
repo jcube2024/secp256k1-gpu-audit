@@ -1,6 +1,6 @@
 # Каталог 50 криптоаналитических гипотез для Bitcoin (`H261`–`H310`): от Блейхенбахера и BKZ до `S_3/S_4` и форензики 129k+ дампов
 
-> Продолжение каталога `HYPOTHESES_H211_H260_BITCOIN.md`. Гипотезы опираются на современные результаты криптоанализа ECC/ECDSA (Howgrave-Graham–Smart, Nguyen–Shparlinski, Bleichenbacher, Breitner–Heninger, Aranha et al. LadderLeak, Galbraith–Ruprai, Coppersmith, Semaev) и наработки проекта (`C-Divisor`, `S_3/S_4`, `GLV`), со строгим контролем по `GEMINI.md`.
+> Продолжение каталога `HYPOTHESES_H211_H260_BITCOIN.md`. Гипотезы опираются на современные результаты криптоанализа ECC/ECDSA (Howgrave-Graham–Smart, Nguyen–Shparlinski, Bleichenbacher, Breitner–Heninger, Aranha et al. LadderLeak, Galbraith–Ruprai, Coppersmith, Semaev) и наработки проекта (`C-Divisor`, `S_3/S_4`, `GLV`), со строгим контролем по протоколу строгой верификации.
 
 ---
 
