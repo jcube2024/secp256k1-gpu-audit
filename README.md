@@ -92,11 +92,12 @@ python3 audit_cli.py bench cdivisor_v4_fp16_cufft
 - **User Guide & CLI Reference (RU):** [`docs/USAGE_RU.md`](docs/USAGE_RU.md)
 - **User Guide & CLI Reference (EN):** [`docs/USAGE_EN.md`](docs/USAGE_EN.md)
 
-### 4-Part Scientific Paper Series (`docs/papers/`)
+### 5-Part Scientific Paper Series (`docs/papers/`)
 1. **Paper I — Smooth `C-Divisor` Band Structure & Invisible Modular Leakage:** [`docs/papers/01_smooth_c_divisor_and_band_structure.md`](docs/papers/01_smooth_c_divisor_and_band_structure.md) *(Theorems 1–4, $N \equiv 1 \pmod{192}$, $5N - 21$, `C=24 + v4 FP16 cuFFT`, Semaev $S_3$)*
 2. **Paper II — `16 TB` Virtual `FP16 cuFFT` & `5-Bucket NVMe Streaming Wagner`:** [`docs/papers/02_memory_virtualization_16tb_fp16_cufft_wagner.md`](docs/papers/02_memory_virtualization_16tb_fp16_cufft_wagner.md) *(`71.1×` speedup, exact `L=8` law, `500k`-sig record, `LadderLeak 2%`, `Top-K` predicate, `30×` CUB Wagner)*
 3. **Paper III — `G6K` Hybrids, GPU Tensor-Core `Beam-Sieve-CVP` & Robust ML Auditing:** [`docs/papers/03_g6k_hybrids_beam_sieve_cvp_and_robust_ml.md`](docs/papers/03_g6k_hybrids_beam_sieve_cvp_and_robust_ml.md) *(Non-convex bimodal `29s`, `Beam-Sieve-CVP` `0.21s`, real `2.50`-bit `q`-ary plateau, `IRLS-Huber`, Blind Router, GSO Controller)*
 4. **Paper IV — Catalog of 12 Refuted Hypotheses & DGX Spark / FPGA Roadmap:** [`docs/papers/04_refuted_hypotheses_and_nextgen_hardware_roadmap.md`](docs/papers/04_refuted_hypotheses_and_nextgen_hardware_roadmap.md) *(Rigorous proofs of impossibility R1–R12 + quantitative DGX Spark 128 GB & FPGA scaling)*
+5. **Paper V — Toroidal ResNet v3.1 & Toroidal Fourier Networks on $\mathbb{T}^{448}$:** [EN](docs/papers/05_toroidal_resnet_and_fourier_nets.md) | [RU](docs/knowledge_base/ru/TOROIDAL_RESNET_ARTICLE_RU.md) *(896-dim circular phase embeddings, Two-Phase L1 Feature Gate, 5% mid-bit & `mod 17` detection, and Toroidal v4 roadmap)*
 
 ### Bilingual Knowledge Base: ECC Handbook, Theorems & All 310 Hypotheses (`docs/knowledge_base/`)
 - **Full Index (RU + EN):** [`docs/knowledge_base/README.md`](docs/knowledge_base/README.md)
