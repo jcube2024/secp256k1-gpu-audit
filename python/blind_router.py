@@ -68,15 +68,21 @@ def fast_dual_probe_snr(t_list, u_list, n_sigs: int = 100, n_subsets: int = 10, 
         rms = math.sqrt(float(np.mean(spec * spec))) + 1e-12
         return float(np.max(spec)) / rms
 
-    return eval_h(1), eval_h(2)
+    return {h: eval_h(h) for h in range(1, 9)}
 
 
 def blind_audit_signatures(t_list, u_list, custom_divisors=None):
     """
-    Run multi-hypothesis Zero-Knowledge blind audit across h=1, h=2, and Smooth C-Divisors.
+    Run multi-hypothesis Zero-Knowledge blind audit across harmonics h=1..8 and Smooth C-Divisors.
     """
     t0 = time.perf_counter()
-    snr_h1, snr_h2 = fast_dual_probe_snr(t_list, u_list)
+    h_snrs = fast_dual_probe_snr(t_list, u_list)
+    if not isinstance(h_snrs, dict):
+        h_snrs = {h: 0.0 for h in range(1, 9)}
+    snr_h1 = h_snrs[1]
+    snr_h2 = h_snrs[2]
+    best_h = max(h_snrs, key=lambda k: h_snrs[k])
+    best_h_snr = h_snrs[best_h]
 
     fams = build_smooth_families()
     div_probes = [
@@ -95,7 +101,8 @@ def blind_audit_signatures(t_list, u_list, custom_divisors=None):
         inv_c = pow(c_val, -1, N_ORDER)
         t_div = [(t * inv_c) % N_ORDER for t in t_list]
         u_div = [(u * inv_c) % N_ORDER for u in u_list]
-        s_div, _ = fast_dual_probe_snr(t_div, u_div)
+        s_map = fast_dual_probe_snr(t_div, u_div)
+        s_div = s_map[1] if isinstance(s_map, dict) else 0.0
         div_snrs[name] = s_div
         if s_div > best_div_snr:
             best_div_snr = s_div
@@ -103,24 +110,26 @@ def blind_audit_signatures(t_list, u_list, custom_divisors=None):
 
     dt = time.perf_counter() - t0
     THRESH = 5.8
-    if best_div_snr >= THRESH and best_div_snr > snr_h1 * 1.25:
+    if best_div_snr >= THRESH and best_div_snr > best_h_snr * 1.15:
         verdict = f"MODULAR_{best_div_name}"
         engine = f"C-Divisor ({best_div_name}) + v4 FP16 cuFFT"
-    elif snr_h2 >= THRESH and snr_h1 < THRESH:
-        verdict = "NONCONVEX_BIMODAL"
-        engine = "2nd-Harmonic G6K -> 4TB CSR cuFFT"
+    elif best_h >= 2 and best_h_snr >= THRESH and snr_h1 < THRESH:
+        verdict = f"NONCONVEX_{best_h}MODAL (h={best_h})"
+        engine = f"{best_h}th-Harmonic G6K -> 4TB CSR cuFFT"
     elif snr_h1 >= THRESH:
         verdict = "MSB_LEAK"
         engine = "G6K->cuFFT / v4 FP16 cuFFT (or Huber-Sieve / IRLS if noisy)"
     else:
         verdict = "CLEAN"
-        engine = "NONE (no leakage detected at 6-bit dual-probe depth)"
+        engine = "NONE (no leakage detected at 6-bit dual-probe depth; run toroidal_resnet_v4 for lag/prime/mid-bit)"
 
     return {
         "verdict": verdict,
         "engine": engine,
         "snr_h1": snr_h1,
         "snr_h2": snr_h2,
+        "h_snrs": h_snrs,
+        "best_h": (best_h, best_h_snr),
         "div_snrs": div_snrs,
         "best_div": (best_div_name, best_div_snr),
         "elapsed_s": dt,

@@ -140,6 +140,11 @@ def generate_synthetic_rsz(
             elif leak_type == "bimodal":
                 base = 0 if (rng.getrandbits(1) == 0) else (N_ORDER >> 1)
                 k = (base + rng.randrange(1, max(2, B_bound // 2))) % N_ORDER
+            elif leak_type == "trimodal":
+                # Non-convex 3-interval leak: blind to BKZ, h=1 AND h=2! Only caught at h=3!
+                third = N_ORDER // 3
+                base = rng.randrange(3) * third
+                k = (base + rng.randrange(1, max(2, B_bound // 3))) % N_ORDER
             elif leak_type == "cdiv":
                 # Full 256-bit uniform k with k mod divisor == 0 (ZERO MSB leakage!)
                 q = rng.randrange(1, max(2, N_ORDER // divisor))

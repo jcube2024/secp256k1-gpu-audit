@@ -64,6 +64,9 @@ def cmd_audit(args):
         res = blind_router.blind_audit_signatures(t_list, u_list, custom_divisors=custom_divs)
         print(f"  Harmonic h=1 (MSB / LadderLeak)  : SNR = {res['snr_h1']:.2f}")
         print(f"  Harmonic h=2 (Non-Convex Bimodal): SNR = {res['snr_h2']:.2f}")
+        if "h_snrs" in res:
+            h_line = " | ".join(f"h{h}={res['h_snrs'][h]:.2f}" for h in range(3, 9))
+            print(f"  Higher Harmonics (3..8-modal)    : {h_line}")
         for dname, dsnr in res["div_snrs"].items():
             print(f"  Smooth C-Divisor [{dname:12s}] : SNR = {dsnr:.2f}")
         print(f"  Elapsed                          : {res['elapsed_s']:.2f}s")
@@ -127,7 +130,7 @@ def main():
 
     # 1. Generate synthetic r,s,z CSV
     p_gen = sub.add_parser("generate", help="Generate synthetic Zero-Knowledge (r, s, z) CSV signatures")
-    p_gen.add_argument("--type", choices=["clean", "msb", "bimodal", "cdiv", "noisy"], default="msb")
+    p_gen.add_argument("--type", choices=["clean", "msb", "bimodal", "trimodal", "cdiv", "noisy"], default="msb")
     p_gen.add_argument("--count", type=int, default=160, help="Number of signatures to generate")
     p_gen.add_argument("--bits", type=float, default=6.0, help="MSB/bimodal/noisy leak bits (default: 6.0)")
     p_gen.add_argument("--divisor", type=int, default=64, help="Divisor C for --type cdiv (default: 64)")
@@ -164,6 +167,7 @@ def main():
             "huber_sieve_gpu",
             "batched_cufft_predicate",
             "wagner_gpu_cub_radix",
+            "toroidal_resnet_v4",
         ],
     )
 
@@ -190,7 +194,8 @@ def main():
         if not os.path.exists(bin_path):
             print(f"[!] Binary {bin_path} not built yet. Run `make all` first.", file=sys.stderr)
             sys.exit(1)
-        sys.exit(subprocess.call([bin_path]))
+        cmd = [bin_path, "--self-test", "24000"] if args.engine == "toroidal_resnet_v4" else [bin_path]
+        sys.exit(subprocess.call(cmd))
 
 
 if __name__ == "__main__":
