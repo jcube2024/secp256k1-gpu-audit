@@ -98,6 +98,13 @@ python3 audit_cli.py bench cdivisor_v4_fp16_cufft
 3. **Paper III — `G6K` Hybrids, GPU Tensor-Core `Beam-Sieve-CVP` & Robust ML Auditing:** [`docs/papers/03_g6k_hybrids_beam_sieve_cvp_and_robust_ml.md`](docs/papers/03_g6k_hybrids_beam_sieve_cvp_and_robust_ml.md) *(Non-convex bimodal `29s`, `Beam-Sieve-CVP` `0.21s`, real `2.50`-bit `q`-ary plateau, `IRLS-Huber`, Blind Router, GSO Controller)*
 4. **Paper IV — Catalog of 12 Refuted Hypotheses & DGX Spark / FPGA Roadmap:** [`docs/papers/04_refuted_hypotheses_and_nextgen_hardware_roadmap.md`](docs/papers/04_refuted_hypotheses_and_nextgen_hardware_roadmap.md) *(Rigorous proofs of impossibility R1–R12 + quantitative DGX Spark 128 GB & FPGA scaling)*
 
+### Bilingual Knowledge Base: ECC Handbook, Theorems & All 310 Hypotheses (`docs/knowledge_base/`)
+- **Full Index (RU + EN):** [`docs/knowledge_base/README.md`](docs/knowledge_base/README.md)
+- **Elliptic Curve Cryptography Handbook** *(Semaev $S_m$, McGuire–Mueller, zk-SNARK Pairings)*: [RU (64 KB)](docs/knowledge_base/ru/ECC_HANDBOOK_RU.md) | [EN](docs/knowledge_base/en/ECC_HANDBOOK_EN.md)
+- **Smooth `C-Divisor` Theorem & `(a, b, C)` Reductions:** [RU (43 KB)](docs/knowledge_base/ru/C_DIVISOR_THEOREM_RU.md) | [EN](docs/knowledge_base/en/C_DIVISOR_THEOREM_EN.md)
+- **All 310 Research Hypotheses (`H1–H310` — Confirmed, Bounded & Extended):** [RU (`H1–H160`)](docs/knowledge_base/ru/HYPOTHESES_H1_H160_RU.md) · [RU (`H161–H210`)](docs/knowledge_base/ru/HYPOTHESES_H161_H210_RU.md) · [RU (`H211–H260`)](docs/knowledge_base/ru/HYPOTHESES_H211_H260_BITCOIN_RU.md) · [RU (`H261–H310`)](docs/knowledge_base/ru/HYPOTHESES_H261_H310_CRYPTO_RU.md) | [EN Full Index](docs/knowledge_base/en/HYPOTHESES_H1_H310_EN.md)
+- **Verified Facts & Explicitly Refuted Hypotheses:** [RU](docs/knowledge_base/ru/VERIFIED_AND_REFUTED_HYPOTHESES_RU.md) | [EN](docs/knowledge_base/en/VERIFIED_AND_REFUTED_HYPOTHESES_EN.md)
+
 ### Overview Articles & Media
 - **Unified Overview Paper (EN):** [`docs/PAPER_EN.md`](docs/PAPER_EN.md)
 - **Russian Technical Article (Habr / Conference):** [`docs/ARTICLE_RU.md`](docs/ARTICLE_RU.md)
