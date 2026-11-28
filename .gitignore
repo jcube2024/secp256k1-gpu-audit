@@ -1,7 +1,12 @@
 build/
 __pycache__/
 *.pyc
+*.o
+*.so
+*.a
+*.egg-info/
 *.bin
 *.tmp
 *.log
+.last_build
 .DS_Store

@@ -122,6 +122,7 @@ Every donor/sponsor will be credited (if desired) in the upcoming **DGX Spark `2
 
 ---
 
-## Ethics & Scope
+## Third-Party Attributions & Ethics
 
-All tools in this repository are strictly intended for **defensive cryptographic auditing, side-channel testing of your own implementations, and reproducible academic research** using synthetic Zero-Knowledge test instances.
+- Includes our CUDA 12 / Python 3.12 / RTX 3050 patched version of **G6K-GPU-Tensor** in [`third_party/G6K-GPU-Tensor/`](third_party/G6K-GPU-Tensor/) (upstream: <https://github.com/WvanWoerden/G6K-GPU-Tensor>). See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and [`LICENSE`](LICENSE) for full attribution details.
+- All tools in this repository are strictly intended for **defensive cryptographic auditing, side-channel testing of your own implementations, and reproducible academic research** using synthetic Zero-Knowledge test instances.

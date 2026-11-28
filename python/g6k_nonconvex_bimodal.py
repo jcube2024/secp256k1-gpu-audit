@@ -14,8 +14,9 @@ import time
 import numpy as np
 
 import os
-_g6k_dir = os.environ.get("G6K_DIR", "")
-if _g6k_dir:
+_default_g6k = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "third_party", "G6K-GPU-Tensor")
+_g6k_dir = os.environ.get("G6K_DIR", _default_g6k)
+if os.path.isdir(_g6k_dir):
     sys.path.insert(0, _g6k_dir)
 
 from fpylll import BKZ, GSO, IntegerMatrix, LLL
