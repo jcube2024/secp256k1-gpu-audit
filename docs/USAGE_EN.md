@@ -81,4 +81,7 @@ python3 audit_cli.py bench streaming_wagner_500k_v4
 python3 audit_cli.py bench ladderleak_2pct_v4
 python3 audit_cli.py bench huber_sieve_gpu
 python3 audit_cli.py bench wagner_gpu_cub_radix
+
+# Toroidal ResNet v3.1 neural anomaly scanner on any (r, s, z) CSV
+./build/toroidal_resnet_v3 examples/sample_rsz.csv 100000
 ```

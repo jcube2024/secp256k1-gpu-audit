@@ -22,13 +22,13 @@ sudo apt install -y build-essential libsecp256k1-dev python3-pip
 pip install numpy fpylll
 ```
 
-### Сборка всех 8 CUDA-движков
+### Сборка всех 10 CUDA-движков
 ```bash
 cd secp256k1-gpu-audit
 # Для RTX 30xx используется sm_86; для RTX 40xx укажите ARCH=sm_89, для Hopper/Blackwell — ARCH=sm_90
 make -j4 all
 ```
-Скомпилированные бинарники появятся в папке `build/`.
+Скомпилированные бинарники появятся в папке `build/` (включая `toroidal_resnet_v3` и `toroidal_fourier_net` для нейросетевого сканирования `(r, s, z)` CSV). Пропатченная под CUDA 12 / Python 3.12 версия `G6K-GPU-Tensor` уже включена в `third_party/G6K-GPU-Tensor/`.
 
 ---
 
@@ -133,4 +133,7 @@ python3 audit_cli.py bench cdivisor_v4_fp16_cufft
 # GPU L1/Huber-Sieve (20-40% выбросов) и 30x GPU CUB RadixSort Wagner
 python3 audit_cli.py bench huber_sieve_gpu
 python3 audit_cli.py bench wagner_gpu_cub_radix
+
+# Нейросетевой детектор аномалий Toroidal ResNet v3.1 на вашем (r, s, z) CSV
+./build/toroidal_resnet_v3 examples/sample_rsz.csv 100000
 ```
