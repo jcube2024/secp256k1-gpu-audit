@@ -13,6 +13,7 @@ TARGETS := \
 	$(BUILD_DIR)/batched_cufft_predicate \
 	$(BUILD_DIR)/wagner_gpu_cub_radix \
 	$(BUILD_DIR)/toroidal_resnet_v3 \
+	$(BUILD_DIR)/toroidal_resnet_v4 \
 	$(BUILD_DIR)/toroidal_fourier_net \
 	$(BUILD_DIR)/g6k_batched_cufft_solver \
 	$(BUILD_DIR)/g6k_hybrid_predicate_solver \
@@ -51,6 +52,9 @@ $(BUILD_DIR)/wagner_gpu_cub_radix: cuda/wagner_gpu_cub_radix.cu
 	$(NVCC) $(CXXFLAGS) $< -o $@
 
 $(BUILD_DIR)/toroidal_resnet_v3: cuda/toroidal_resnet_v3.cu
+	$(NVCC) $(CXXFLAGS) $< -o $@ -lcublas -lsecp256k1
+
+$(BUILD_DIR)/toroidal_resnet_v4: cuda/toroidal_resnet_v4.cu
 	$(NVCC) $(CXXFLAGS) $< -o $@ -lcublas -lsecp256k1
 
 $(BUILD_DIR)/toroidal_fourier_net: cuda/toroidal_fourier_net.cu
