@@ -11,7 +11,9 @@ TARGETS := \
 	$(BUILD_DIR)/sieve_cvp_gpu \
 	$(BUILD_DIR)/huber_sieve_gpu \
 	$(BUILD_DIR)/batched_cufft_predicate \
-	$(BUILD_DIR)/wagner_gpu_cub_radix
+	$(BUILD_DIR)/wagner_gpu_cub_radix \
+	$(BUILD_DIR)/toroidal_resnet_v3 \
+	$(BUILD_DIR)/toroidal_fourier_net
 
 .PHONY: all clean test
 
@@ -43,6 +45,12 @@ $(BUILD_DIR)/batched_cufft_predicate: cuda/batched_cufft_predicate.cu
 
 $(BUILD_DIR)/wagner_gpu_cub_radix: cuda/wagner_gpu_cub_radix.cu
 	$(NVCC) $(CXXFLAGS) $< -o $@
+
+$(BUILD_DIR)/toroidal_resnet_v3: cuda/toroidal_resnet_v3.cu
+	$(NVCC) $(CXXFLAGS) $< -o $@ -lcublas -lsecp256k1
+
+$(BUILD_DIR)/toroidal_fourier_net: cuda/toroidal_fourier_net.cu
+	$(NVCC) $(CXXFLAGS) $< -o $@ -lcublas -lsecp256k1
 
 test:
 	python3 audit_cli.py catalog

@@ -26,6 +26,7 @@ We virtualized **8–16 TB** of Fourier space into **~450 MB VRAM** (`v4 FP16 cu
 | 7 | **Sub-Noise-Floor `Top-K + L=8 GPU Predicate`** | `3.50` bits MSB, starved `M=8M` (Top-1 FFT failed; key at **Rank `#193`**) | `~450 MB` VRAM | **Key recovered in `0.31 s`** (`Pred SNR = 9.80`) | [`cuda/batched_cufft_predicate.cu`](cuda/batched_cufft_predicate.cu) |
 | 8 | **GPU `CUB RadixSort` Wagner + `Huber-Sieve` ($L_1$)** | `32M` Wagner round / `20–40%` outliers (`L2 BKZ` fails) | RTX 3050 | **`30.0×` vs 16-core CPU (`0.045 s`)** / **`0.29–0.83 s` SOLVED** | [`cuda/wagner_gpu_cub_radix.cu`](cuda/wagner_gpu_cub_radix.cu), [`cuda/huber_sieve_gpu.cu`](cuda/huber_sieve_gpu.cu) |
 | 9 | **ML / Robust Optimization Audit Suite** | `IRLS-Huber` ($w_i \in [0, 1]$), **Blind Multi-Divisor Router**, **GSO Controller** | CPU + GPU | **100% outlier suppression (`20–35%`)**, **SNR `16.5–19.7` blind routing**, **23s feasibility prediction** | [`audit_cli.py`](audit_cli.py) |
+| 10 | **Toroidal ResNet v3.1 & Toroidal Fourier Net** | VRAM-resident SiLU + Two-Phase L1 Feature Gate (`896-dim`, `cuBLAS`) on `(r,s,z)` CSV | RTX 3050 (`cuBLAS`) | **Detects 5% mid-bit & 15% odd-modulus (`s % 17 == 0`) anomalies vs BIP-62 control** | [`cuda/toroidal_resnet_v3.cu`](cuda/toroidal_resnet_v3.cu), [`cuda/toroidal_fourier_net.cu`](cuda/toroidal_fourier_net.cu) |
 
 ![256-bit Phase Map](media/charts/fig1_phase_map_256bit.png)
 
