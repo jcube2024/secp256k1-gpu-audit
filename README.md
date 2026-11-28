@@ -114,9 +114,8 @@ All results above were achieved on a **single 4 GB VRAM consumer laptop (`RTX 30
 This entire suite, all papers, and all reproducible CUDA/Python benchmarks are released **100% open-source under the MIT License**. If you find this research useful for auditing ECDSA implementations, cryptography education, or GPU/FPGA optimization, you can help fund our next-stage lab hardware (**NVIDIA DGX Spark + FPGA Dev Board**):
 
 - **Goal:** NVIDIA DGX Spark (`~$3,000–$4,000`) + FPGA Dev Board (`~$1,500–$2,500`)
-- **GitHub Sponsors:** `https://github.com/sponsors/YOUR_GITHUB_HANDLE` *(replace with your handle)*
-- **Bitcoin (BTC):** `bc1q...YOUR_BTC_ADDRESS...`
-- **Ethereum / USDT (ERC-20):** `0x...YOUR_ETH_ADDRESS...`
+- **Bitcoin (BTC):** `16MnsRAKkW2jx2CbijUFwHaS1bUhadpBxT`
+- **Ethereum / USDT (ERC-20):** `0xf10f3b53366c5e81285aa6dc1ebb7eff6e44101b`
 
 Every donor/sponsor will be credited (if desired) in the upcoming **DGX Spark `2.0–2.5`-bit** and **FPGA Streaming Wagner/FFT** papers and benchmarks.
 
