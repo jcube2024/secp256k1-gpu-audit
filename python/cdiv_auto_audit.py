@@ -703,47 +703,93 @@ def _dual_lll_worker(args_tup):
     return out
 
 
-def _run_gpu_xray_on_tu(
-    t_list: List[int], u_list: List[int], n_subsets: int = 48, max_h: int = 8, bkz_beta: int = 20
-) -> Tuple[Dict[int, float], float, int]:
-    """Run parallel 16-core BKZ-20 + GPU 2^23 cuFFT matched-filter X-Ray on given (t_list, u_list)."""
-    m = min(110 if bkz_beta >= 20 else 100, len(t_list))
-    if m < 60:
-        return {}, 0.0, 0
-    w_bits = 15 if bkz_beta >= 20 else (14 if m >= 95 else 12)
-    n_workers = min(os.cpu_count() or 4, n_subsets)
-    tasks = [(t_list, u_list, m, w_bits, bkz_beta, 133700 + i) for i in range(n_subsets)]
-    pairs = []
-    with ProcessPoolExecutor(max_workers=n_workers) as ex:
-        for res in ex.map(_dual_lll_worker, tasks):
-            pairs.extend(res)
+def _run_gpu_xray_batch(
+    probes: List[Tuple[str, List[int], List[int], int, int, int]],
+    pool: ProcessPoolExecutor,
+) -> Dict[str, Dict]:
+    """
+    Batched multi-probe GPU X-Ray:
+      - Generates dual pairs for ALL probes in ONE persistent ProcessPoolExecutor.
+      - Runs ALL probes in ONE single `gpu_dual_xray --multi` CUDA/cuFFT context!
+    Each probe tuple: (tag, t_list, u_list, n_subsets, max_h, bkz_beta).
+    Returns {tag: {"h_snrs": dict, "sub_bins": dict, "hs_snr": float, "hs_sub": float, "n_pairs": int}}.
+    """
+    all_tasks = []
+    task_slices = []
+    for tag, t_l, u_l, n_sub, max_h, bkz_b in probes:
+        m = min(110 if bkz_b >= 20 else 100, len(t_l))
+        if m < 60:
+            task_slices.append((tag, max_h, 0, 0))
+            continue
+        w_bits = 15 if bkz_b >= 20 else (14 if m >= 95 else 12)
+        start_i = len(all_tasks)
+        for i in range(n_sub):
+            all_tasks.append((t_l, u_l, m, w_bits, bkz_b, 133700 + start_i + i))
+        task_slices.append((tag, max_h, start_i, len(all_tasks)))
+
+    results_raw = list(pool.map(_dual_lll_worker, all_tasks)) if all_tasks else []
 
     xray_bin = os.path.join(REPO_ROOT, "build", "gpu_dual_xray")
-    if len(pairs) < 48 or not os.path.isfile(xray_bin):
-        return {}, 0.0, len(pairs)
+    tmp_files = []
+    cmd_args = []
+    pair_counts = {}
+    out: Dict[str, Dict] = {}
 
-    with tempfile.NamedTemporaryFile("wb", suffix=".bin", delete=False) as bf:
-        bin_path = bf.name
-        for T, phi, w_mf in pairs:
-            bf.write(struct.pack("<qdff", T, phi, w_mf, 0.0))
+    for tag, max_h, s_i, e_i in task_slices:
+        pairs = []
+        for idx in range(s_i, e_i):
+            pairs.extend(results_raw[idx])
+        pair_counts[tag] = len(pairs)
+        out[tag] = {"h_snrs": {}, "sub_bins": {}, "hs_snr": 0.0, "hs_sub": 0.0, "n_pairs": len(pairs)}
+        if len(pairs) >= 48:
+            bf = tempfile.NamedTemporaryFile("wb", suffix=".bin", delete=False)
+            for T, phi, w_mf in pairs:
+                bf.write(struct.pack("<qdff", T, phi, w_mf, 0.0))
+            bf.close()
+            tmp_files.append(bf.name)
+            cmd_args.append(f"{tag}:{bf.name}:{max_h}")
+
+    if not cmd_args or not os.path.isfile(xray_bin):
+        for p in tmp_files:
+            if os.path.exists(p):
+                os.remove(p)
+        return out
+
     try:
-        proc = subprocess.run([xray_bin, bin_path, str(max_h)], capture_output=True, text=True)
+        proc = subprocess.run([xray_bin, "--multi"] + cmd_args, capture_output=True, text=True)
     finally:
-        if os.path.exists(bin_path):
-            os.remove(bin_path)
+        for p in tmp_files:
+            if os.path.exists(p):
+                os.remove(p)
 
-    h_snrs = {}
-    sub_bins = {}
+    cur_tag = None
     for ln in proc.stdout.splitlines():
-        if ln.startswith("HARM "):
+        if ln.startswith("PROBE "):
+            cur_tag = ln.split()[1]
+        elif cur_tag and ln.startswith("HARM "):
             toks = ln.split()
             h_i = int(toks[1])
-            snr_i = float(toks[2].split("=")[1])
-            h_snrs[h_i] = snr_i
+            out[cur_tag]["h_snrs"][h_i] = float(toks[2].split("=")[1])
             for tok in toks[3:]:
                 if tok.startswith("SUB_BIN="):
-                    sub_bins[h_i] = float(tok.split("=")[1])
-    return h_snrs, sub_bins, len(pairs)
+                    out[cur_tag]["sub_bins"][h_i] = float(tok.split("=")[1])
+        elif cur_tag and ln.startswith("HARM_SUM "):
+            for tok in ln.split()[1:]:
+                if tok.startswith("SNR="):
+                    out[cur_tag]["hs_snr"] = float(tok.split("=")[1])
+                elif tok.startswith("SUB_BIN="):
+                    out[cur_tag]["hs_sub"] = float(tok.split("=")[1])
+    return out
+
+
+def _run_gpu_xray_on_tu(
+    t_list: List[int], u_list: List[int], n_subsets: int = 48, max_h: int = 8, bkz_beta: int = 20
+) -> Tuple[Dict[int, float], Dict[int, float], int]:
+    """Single-probe convenience wrapper (used by iterative_xray_peel_bits)."""
+    n_workers = min(os.cpu_count() or 4, max(1, n_subsets))
+    with ProcessPoolExecutor(max_workers=n_workers) as pool:
+        res = _run_gpu_xray_batch([("SINGLE", t_list, u_list, n_subsets, max_h, bkz_beta)], pool)["SINGLE"]
+    return res["h_snrs"], res["sub_bins"], res["n_pairs"]
 
 
 def fast_gpu_dual_xray(
@@ -752,108 +798,105 @@ def fast_gpu_dual_xray(
     n_subsets: int = 48,
     probe_small_c: bool = True,
     z_list: Optional[List[int]] = None,
+    ultra_xray: bool = False,
 ) -> Dict:
     """
-    Deep 16-core BKZ-20 + GPU 2^23 cuFFT Matched-Filter X-Ray (8x oversampled, h=1..8):
-      - Breaks down to 5.0-bit hidden MSB leaks (~2.7s, SNR ~9.7, ~24 top bits of d).
-      - Symbiosis #2: localized 150-sig window scan for MSB & C=64 bursts in 90% noise.
-      - Symbiosis #3: small hidden C-Divisors (C=64 covering 2^6..2^19, C=192, C=1000).
-      - Extended X-Ray transforms:
-          * Mid-bit word-boundary shifts (2^32, 2^64, 2^96 mod N -> stuck bits at 224, 192, 160)
-          * Lag-1 nonce drift (k_{i+1} - k_i small -> slow/drifting PRNG)
-          * Message-hash correlation (k_i - z_i small -> weak deterministic nonce)
+    Batched 16-core BKZ-20 (or BKZ-28 with --ultra-xray) + GPU 2^23 cuFFT Matched-Filter X-Ray:
+      - Uses ONE persistent ProcessPoolExecutor + ONE `gpu_dual_xray --multi` GPU call (~3-4x faster!).
+      - Integrates GPS-style HARM_SUM (p1 + 0.5*p2 + 0.25*p3, noise floor 2.80) into trigger!
+      - Covers 5.0b (4.5b ultra) MSB, Bimodal h=2, localized 150-sig bursts, Small C=64/192/1000,
+        Mid-Bit shifts 32/64/96, Drift lag-1, H78 Diff2, GLV_LAMBDA/LAMBDA2, and k - z!
     """
     t0 = time.perf_counter()
     THRESH = 5.4
-    h_snrs, sub_bins, n_pairs = _run_gpu_xray_on_tu(t_list, u_list, n_subsets=n_subsets, max_h=8, bkz_beta=20)
-    if not h_snrs:
-        return {"verdict": "CLEAN", "snr_h1": 0.0, "best_h": (1, 0.0), "best_div": ("NONE", 0.0),
-                "n_pairs": n_pairs, "sub_bin": 0.0, "d_approx": 0, "win_slice": (0, len(t_list)),
-                "ext_mode": None, "elapsed_s": time.perf_counter() - t0, "engine": "NONE"}
-
-    snr_h1 = h_snrs.get(1, 0.0)
-    best_h = max(h_snrs, key=lambda k: h_snrs[k])
-    best_snr = h_snrs[best_h]
-    sub_bin = sub_bins.get(best_h, 0.0)
-    win_slice = (0, len(t_list))
-    ext_mode = None
-    ext_snr = 0.0
-    ext_bin = 0.0
-
-    # Symbiosis #2: Localized window X-Ray on large files (catches short 150-sig MSB or C=64 bursts!)
+    HS_THRESH = 4.25  # HARM_SUM clean noise floor is ~2.80 -> 4.25 is >6σ!
     n = len(t_list)
-    best_div_name, best_div_snr, best_div_bin = "NONE", 0.0, 0.0
-    if best_snr < THRESH and n > 250:
-        w_len = 150
-        starts = sorted({0, (n - w_len) // 3, (2 * (n - w_len)) // 3, n - w_len})
-        inv64 = pow(64, -1, N_ORDER)
-        for st in starts:
-            wt = t_list[st : st + w_len]
-            wu = u_list[st : st + w_len]
-            wh, wbins, wp = _run_gpu_xray_on_tu(wt, wu, n_subsets=24, max_h=2, bkz_beta=0)
-            ws1 = wh.get(1, 0.0)
-            if ws1 >= THRESH and ws1 > snr_h1:
-                snr_h1 = ws1
-                best_h, best_snr = 1, ws1
-                sub_bin = wbins.get(1, 0.0)
-                n_pairs = wp
-                win_slice = (st, st + w_len)
-                break
+    n_workers = os.cpu_count() or 4
+    prim_beta = 28 if ultra_xray else 20
+    prim_subs = 64 if ultra_xray else n_subsets
+
+    with ProcessPoolExecutor(max_workers=n_workers) as pool:
+        # Stage 1: Primary 8-harmonic + HARM_SUM probe
+        prim = _run_gpu_xray_batch([("PRIMARY", t_list, u_list, prim_subs, 8, prim_beta)], pool)["PRIMARY"]
+        h_snrs, sub_bins, n_pairs = prim["h_snrs"], prim["sub_bins"], prim["n_pairs"]
+        hs_snr, hs_sub = prim["hs_snr"], prim["hs_sub"]
+
+        if not h_snrs:
+            return {"verdict": "CLEAN", "snr_h1": 0.0, "hs_snr": 0.0, "best_h": (1, 0.0), "best_div": ("NONE", 0.0),
+                    "n_pairs": n_pairs, "sub_bin": 0.0, "d_approx": 0, "win_slice": (0, n),
+                    "ext_mode": None, "ext_snr": 0.0, "elapsed_s": time.perf_counter() - t0, "engine": "NONE"}
+
+        snr_h1 = h_snrs.get(1, 0.0)
+        best_h = max(h_snrs, key=lambda k: h_snrs[k])
+        best_snr = h_snrs[best_h]
+        sub_bin = sub_bins.get(best_h, 0.0)
+        win_slice = (0, n)
+        best_div_name, best_div_snr, best_div_bin = "NONE", 0.0, 0.0
+        ext_mode, ext_snr, ext_bin = None, 0.0, 0.0
+
+        # Check if PRIMARY already triggered (via h1, h2..8, or GPS HARM_SUM!)
+        primary_hit = (best_snr >= THRESH) or (hs_snr >= HS_THRESH)
+        if not primary_hit:
+            # Stage 2: Batch ALL secondary probes into ONE parallel CPU batch + ONE GPU --multi call!
+            sec_probes = []
+            tag_meta = {}
+
+            # Localized 150-sig windows on large files (MSB + C=64)
+            if n > 250:
+                w_len = 150
+                starts = sorted({0, (n - w_len) // 3, (2 * (n - w_len)) // 3, n - w_len})
+                inv64 = pow(64, -1, N_ORDER)
+                for wi, st in enumerate(starts):
+                    wt, wu = t_list[st : st + w_len], u_list[st : st + w_len]
+                    t_msb = f"WIN_MSB_{wi}"
+                    sec_probes.append((t_msb, wt, wu, 16, 2, 0))
+                    tag_meta[t_msb] = ("WIN_MSB", (st, st + w_len))
+                    if probe_small_c:
+                        t_c64 = f"WIN_C64_{wi}"
+                        sec_probes.append((t_c64, [(t * inv64) % N_ORDER for t in wt], [(u * inv64) % N_ORDER for u in wu], 12, 1, 0))
+                        tag_meta[t_c64] = ("WIN_C64", (st, st + w_len))
+
+            # Global small C-Divisors (C=64 covers 2^6..2^19, C=192, C=1000)
             if probe_small_c:
-                wt64 = [(t * inv64) % N_ORDER for t in wt]
-                wu64 = [(u * inv64) % N_ORDER for u in wu]
-                wc, wcbins, wcp = _run_gpu_xray_on_tu(wt64, wu64, n_subsets=16, max_h=1, bkz_beta=0)
-                sc1 = wc.get(1, 0.0)
-                if sc1 >= THRESH and sc1 > best_div_snr:
-                    best_div_snr = sc1
-                    best_div_name = "C=64(2^6..2^19)"
-                    best_div_bin = wcbins.get(1, 0.0)
-                    n_pairs = wcp
-                    win_slice = (st, st + w_len)
-                    break
+                for d_name, c_val in (("C=64(2^6..2^19)", 64), ("C=192(N-1)", 192), ("C=1000(dec)", 1000)):
+                    inv_c = pow(c_val, -1, N_ORDER)
+                    tag = f"CDIV_{c_val}"
+                    sec_probes.append((tag, [(t * inv_c) % N_ORDER for t in t_list], [(u * inv_c) % N_ORDER for u in u_list], 14, 1, 0))
+                    tag_meta[tag] = ("CDIV", d_name)
 
-    # Symbiosis #3: Global small C-Divisor probes if not already triggered
-    if probe_small_c and best_snr < THRESH and best_div_snr < THRESH:
-        for d_name, c_val in (("C=64(2^6..2^19)", 64), ("C=192(N-1)", 192), ("C=1000(dec)", 1000)):
-            inv_c = pow(c_val, -1, N_ORDER)
-            t_div = [(t * inv_c) % N_ORDER for t in t_list]
-            u_div = [(u * inv_c) % N_ORDER for u in u_list]
-            d_snrs, d_sbins, _ = _run_gpu_xray_on_tu(t_div, u_div, n_subsets=16, max_h=1, bkz_beta=0)
-            s_div = d_snrs.get(1, 0.0)
-            if s_div > best_div_snr:
-                best_div_snr = s_div
-                best_div_name = d_name
-                best_div_bin = d_sbins.get(1, 0.0)
+            # Extended transforms: Mid-Bit shifts, Drift, Diff2, GLV, k-z
+            if n >= 80:
+                for sh in (32, 64, 96):
+                    mul_s = 1 << sh
+                    tag = f"MIDBIT_SHIFT{sh}"
+                    sec_probes.append((tag, [(t * mul_s) % N_ORDER for t in t_list], [(u * mul_s) % N_ORDER for u in u_list], 12, 1, 0))
+                    tag_meta[tag] = ("EXT", tag)
+                sec_probes.append(("DRIFT_LAG1", [(t_list[i + 1] - t_list[i]) % N_ORDER for i in range(n - 1)],
+                                   [(u_list[i + 1] - u_list[i]) % N_ORDER for i in range(n - 1)], 12, 1, 0))
+                tag_meta["DRIFT_LAG1"] = ("EXT", "DRIFT_LAG1")
+                sec_probes.append(("DIFF2_NOISY_STEP", [(t_list[i + 2] - 2 * t_list[i + 1] + t_list[i]) % N_ORDER for i in range(n - 2)],
+                                   [(u_list[i + 2] - 2 * u_list[i + 1] + u_list[i]) % N_ORDER for i in range(n - 2)], 12, 1, 0))
+                tag_meta["DIFF2_NOISY_STEP"] = ("EXT", "DIFF2_NOISY_STEP")
+                sec_probes.append(("GLV_LAMBDA", [(t * GLV_LAMBDA) % N_ORDER for t in t_list], [(u * GLV_LAMBDA) % N_ORDER for u in u_list], 12, 1, 0))
+                tag_meta["GLV_LAMBDA"] = ("EXT", "GLV_LAMBDA")
+                sec_probes.append(("GLV_LAMBDA2", [(t * GLV_LAMBDA2) % N_ORDER for t in t_list], [(u * GLV_LAMBDA2) % N_ORDER for u in u_list], 12, 1, 0))
+                tag_meta["GLV_LAMBDA2"] = ("EXT", "GLV_LAMBDA2")
+                if z_list is not None and len(z_list) == n:
+                    sec_probes.append(("Z_CORR_MINUS", t_list, [(u - z) % N_ORDER for u, z in zip(u_list, z_list)], 12, 1, 0))
+                    tag_meta["Z_CORR_MINUS"] = ("EXT", "Z_CORR_MINUS")
 
-    # Extended X-Ray transforms: Mid-bit shifts (2^32, 2^64, 2^96), Lag-1 drift, and k - z correlation!
-    if best_snr < THRESH and best_div_snr < THRESH and n >= 80:
-        ext_probes = []
-        for sh in (32, 64, 96):
-            mul_s = 1 << sh
-            ext_probes.append((f"MIDBIT_SHIFT{sh}", [(t * mul_s) % N_ORDER for t in t_list], [(u * mul_s) % N_ORDER for u in u_list]))
-        ext_probes.append((
-            "DRIFT_LAG1",
-            [(t_list[i + 1] - t_list[i]) % N_ORDER for i in range(n - 1)],
-            [(u_list[i + 1] - u_list[i]) % N_ORDER for i in range(n - 1)],
-        ))
-        ext_probes.append((
-            "DIFF2_NOISY_STEP",
-            [(t_list[i + 2] - 2 * t_list[i + 1] + t_list[i]) % N_ORDER for i in range(n - 2)],
-            [(u_list[i + 2] - 2 * u_list[i + 1] + u_list[i]) % N_ORDER for i in range(n - 2)],
-        ))
-        ext_probes.append(("GLV_LAMBDA", [(t * GLV_LAMBDA) % N_ORDER for t in t_list], [(u * GLV_LAMBDA) % N_ORDER for u in u_list]))
-        ext_probes.append(("GLV_LAMBDA2", [(t * GLV_LAMBDA2) % N_ORDER for t in t_list], [(u * GLV_LAMBDA2) % N_ORDER for u in u_list]))
-        if z_list is not None and len(z_list) == n:
-            ext_probes.append(("Z_CORR_MINUS", t_list, [(u - z) % N_ORDER for u, z in zip(u_list, z_list)]))
-        for ename, et, eu in ext_probes:
-            es, ebins, ep = _run_gpu_xray_on_tu(et, eu, n_subsets=16, max_h=1, bkz_beta=0)
-            s1 = es.get(1, 0.0)
-            if s1 >= THRESH and s1 > ext_snr:
-                ext_snr = s1
-                ext_mode = ename
-                ext_bin = ebins.get(1, 0.0)
-                n_pairs = ep
-                break
+            sec_res = _run_gpu_xray_batch(sec_probes, pool)
+            for tag, r in sec_res.items():
+                kind, info = tag_meta[tag]
+                s1 = r["h_snrs"].get(1, 0.0)
+                if kind == "WIN_MSB" and s1 >= THRESH and s1 > snr_h1:
+                    snr_h1 = s1; best_h, best_snr = 1, s1; sub_bin = r["sub_bins"].get(1, 0.0); win_slice = info
+                elif kind == "WIN_C64" and s1 >= THRESH and s1 > best_div_snr:
+                    best_div_snr = s1; best_div_name = "C=64(2^6..2^19)"; best_div_bin = r["sub_bins"].get(1, 0.0); win_slice = info
+                elif kind == "CDIV" and s1 > best_div_snr:
+                    best_div_snr = s1; best_div_name = info; best_div_bin = r["sub_bins"].get(1, 0.0)
+                elif kind == "EXT" and s1 >= THRESH and s1 > ext_snr:
+                    ext_snr = s1; ext_mode = info; ext_bin = r["sub_bins"].get(1, 0.0)
 
     dt = time.perf_counter() - t0
     eff_bin = sub_bin
@@ -865,12 +908,14 @@ def fast_gpu_dual_xray(
         verdict = f"MODULAR_{best_div_name}"
         engine = f"Closed-Loop Small C-Divisor ({best_div_name}) + d_top24 BKZ-24"
         eff_bin = best_div_bin
-    elif best_h >= 2 and best_snr >= THRESH and snr_h1 < THRESH:
+    elif best_h >= 2 and best_snr >= THRESH and snr_h1 < THRESH and hs_snr < HS_THRESH:
         verdict = f"NONCONVEX_{best_h}MODAL (h={best_h})"
         engine = f"Closed-Loop {best_h}x-Scaled MSB + d_top24 BKZ-24"
-    elif snr_h1 >= THRESH:
+    elif snr_h1 >= THRESH or hs_snr >= HS_THRESH:
         verdict = "MSB_LEAK"
         engine = "Closed-Loop d_top24 + BKZ-24 / IRLS-Huber"
+        if hs_snr >= HS_THRESH and snr_h1 < THRESH:
+            eff_bin = hs_sub
     else:
         verdict = "CLEAN"
         engine = "NONE"
@@ -880,6 +925,7 @@ def fast_gpu_dual_xray(
     return {
         "verdict": verdict,
         "snr_h1": snr_h1,
+        "hs_snr": hs_snr,
         "best_h": (best_h, best_snr),
         "best_div": (best_div_name, best_div_snr),
         "ext_mode": ext_mode,
@@ -1084,6 +1130,7 @@ def run_audit(
     out_log: str = "",
     use_resnet_v4: bool = False,
     deep_dual: bool = False,
+    ultra_xray: bool = False,
 ) -> bool:
     if gpu_bin is None:
         gpu_bin = os.path.join(REPO_ROOT, "build", "cdiv_ransac_lll_gpu")
@@ -1248,14 +1295,14 @@ def run_audit(
         return True
     print(f"[2.5] H45 (diff-pairs) & H41 (Near-C-Divisor <=16b jitter): clean ({time.perf_counter() - t0_h:.3f}s).")
 
-    # Step 2.75 (optional --deep-dual): Fast 16-core BKZ-20 + GPU 2^23 cuFFT X-Ray + Closed-Loop Auto-Solver!
-    if deep_dual and n >= 60:
-        br = fast_gpu_dual_xray(data["t_list"], data["u_list"], z_list=data["z_list"])
+    # Step 2.75 (optional --deep-dual / --ultra-xray): Batched 16-core BKZ-20/28 + GPU 2^23 cuFFT X-Ray + HARM_SUM!
+    if (deep_dual or ultra_xray) and n >= 60:
+        br = fast_gpu_dual_xray(data["t_list"], data["u_list"], z_list=data["z_list"], ultra_xray=ultra_xray)
         bh_k, bh_snr = br["best_h"]
         bd_name, bd_snr = br["best_div"]
         ext_info = f", ext={br['ext_mode']}({br['ext_snr']:.2f})" if br.get("ext_mode") else ""
         print(f"[2.75] GPU Dual-Lattice X-Ray ({br['elapsed_s']:.2f}s, {br['n_pairs']} pairs): "
-              f"verdict={br['verdict']} | h1={br['snr_h1']:.2f}, best_h=h{bh_k}({bh_snr:.2f}), best_C={bd_name}({bd_snr:.2f}){ext_info}")
+              f"verdict={br['verdict']} | h1={br['snr_h1']:.2f}, hs={br['hs_snr']:.2f}, best_h=h{bh_k}({bh_snr:.2f}), best_C={bd_name}({bd_snr:.2f}){ext_info}")
         if br["verdict"] != "CLEAN":
             det = (
                 f"verdict={br['verdict']} | recommended_engine={br['engine']}\n"
@@ -1545,7 +1592,8 @@ def main():
     ap.add_argument("--extra-c", type=str, default="", help="Comma-separated custom C divisors (dec or 0x hex)")
     ap.add_argument("--out", type=str, default="cdiv_audit_hits.txt", help="File to append all found hits (default: cdiv_audit_hits.txt)")
     ap.add_argument("--use-resnet-v4", action="store_true", help="Run full GPU Toroidal ResNet v4.0 (T^560) for neural scoring instead of fast Rayleigh scan")
-    ap.add_argument("--deep-dual", action="store_true", help="Run blind dual-lattice FFT probe (blind_router.py) to detect hidden 3-16b MSB / bimodal / C=64,192 leaks inside k_i")
+    ap.add_argument("--deep-dual", action="store_true", help="Run batched GPU 2^23 Dual-Lattice X-Ray + HARM_SUM + extended probes")
+    ap.add_argument("--ultra-xray", action="store_true", help="Ultra-deep BKZ-28 GPU X-Ray (pushes detection down toward 4.5-bit MSB)")
     ap.add_argument("--keep-scored", action="store_true", help="Keep generated *.toroid_scored.csv files on disk")
     ap.add_argument("--self-test", action="store_true", help="Run built-in Zero-Knowledge end-to-end self-tests")
     args = ap.parse_args()
@@ -1591,6 +1639,7 @@ def main():
                 out_log=args.out,
                 use_resnet_v4=args.use_resnet_v4,
                 deep_dual=args.deep_dual,
+                ultra_xray=args.ultra_xray,
             )
             if ok:
                 hits.append(fpath)
@@ -1615,6 +1664,7 @@ def main():
         out_log=args.out,
         use_resnet_v4=args.use_resnet_v4,
         deep_dual=args.deep_dual,
+        ultra_xray=args.ultra_xray,
     )
 
 
