@@ -44,10 +44,14 @@ from fpylll import BKZ, IntegerMatrix, LLL
 ODD_PRIMES = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59]
 LAGS = [1, 2, 4, 8, 16]
 
-# secp256k1 curve parameters for exact pure-Python compressed pubkey & R_x verification
+# secp256k1 curve parameters & GLV endomorphism constants (lambda^3 ≡ 1 mod N, beta^3 ≡ 1 mod P)
 SECP_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
 SECP_GX = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798
 SECP_GY = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8
+GLV_LAMBDA = 0x5363AD4CC05C30E0A5261C028812645A122E22EA20816678DF02967C1B23BD72
+GLV_LAMBDA2 = (GLV_LAMBDA * GLV_LAMBDA) % N_ORDER
+GLV_BETA = 0x7AE96A2B657C07106E64479EAC3434E99CF0497512F58995C1396C28719501EE
+GLV_BETA2 = (GLV_BETA * GLV_BETA) % SECP_P
 
 
 def _ec_add(p1: Optional[Tuple[int, int]], p2: Optional[Tuple[int, int]]) -> Optional[Tuple[int, int]]:
@@ -202,6 +206,40 @@ def detect_existing_scores(path: str) -> bool:
                     return False
             return False
     return False
+
+
+def check_glv_related_nonces_h89(data: Dict) -> Optional[Tuple[int, str]]:
+    """
+    H89: Instant O(n) detection of GLV-related nonces (k_j ≡ ±lambda^p * k_i mod N):
+    On secp256k1, x([lambda^p * k]G) ≡ beta^p * x([k]G) (mod P).
+    Verifies recovered d cryptographically via [k_i]G.x mod N == r_i (p_false = 2^-256).
+    """
+    r_list, t_list, u_list = data["r_list"], data["t_list"], data["u_list"]
+    r_map: Dict[int, int] = {}
+    for idx, rv in enumerate(r_list):
+        if rv not in r_map:
+            r_map[rv] = idx
+    for i, ri in enumerate(r_list):
+        for p_pow, beta_p, lam_p in ((1, GLV_BETA, GLV_LAMBDA), (2, GLV_BETA2, GLV_LAMBDA2)):
+            rj_target = (ri * beta_p) % SECP_P
+            if rj_target >= N_ORDER:
+                rj_target -= N_ORDER
+            j = r_map.get(rj_target)
+            if j is None or j == i:
+                continue
+            for sgn in (1, -1):
+                fac = (sgn * lam_p) % N_ORDER
+                denom = (t_list[j] - fac * t_list[i]) % N_ORDER
+                if denom == 0:
+                    continue
+                d_cand = ((fac * u_list[i] - u_list[j]) * pow(denom, -1, N_ORDER)) % N_ORDER
+                if d_cand == 0:
+                    continue
+                ki = (u_list[i] + t_list[i] * d_cand) % N_ORDER
+                pt = ec_mul_g(ki)
+                if pt is not None and (pt[0] % N_ORDER) == ri:
+                    return d_cand, f"pair=({i},{j}), k_j ≡ {'+' if sgn > 0 else '-'}lambda^{p_pow} * k_i"
+    return None
 
 
 def check_nonce_reuse(data: Dict) -> Optional[int]:
@@ -798,6 +836,13 @@ def fast_gpu_dual_xray(
             [(t_list[i + 1] - t_list[i]) % N_ORDER for i in range(n - 1)],
             [(u_list[i + 1] - u_list[i]) % N_ORDER for i in range(n - 1)],
         ))
+        ext_probes.append((
+            "DIFF2_NOISY_STEP",
+            [(t_list[i + 2] - 2 * t_list[i + 1] + t_list[i]) % N_ORDER for i in range(n - 2)],
+            [(u_list[i + 2] - 2 * u_list[i + 1] + u_list[i]) % N_ORDER for i in range(n - 2)],
+        ))
+        ext_probes.append(("GLV_LAMBDA", [(t * GLV_LAMBDA) % N_ORDER for t in t_list], [(u * GLV_LAMBDA) % N_ORDER for u in u_list]))
+        ext_probes.append(("GLV_LAMBDA2", [(t * GLV_LAMBDA2) % N_ORDER for t in t_list], [(u * GLV_LAMBDA2) % N_ORDER for u in u_list]))
         if z_list is not None and len(z_list) == n:
             ext_probes.append(("Z_CORR_MINUS", t_list, [(u - z) % N_ORDER for u, z in zip(u_list, z_list)]))
         for ename, et, eu in ext_probes:
@@ -955,7 +1000,8 @@ def auto_solve_msb_leak(
     for bits in (16, 12, 8):
         B_bound = N_ORDER >> bits
         sub_m = min(use_n, max(22, int(math.ceil(256.0 / bits)) + 8))
-        d_rec, cnt, _, _, _ = irls_huber_attack(sub_t, sub_u, B_bound, n_restarts=20, sub_m=sub_m, seed=42 + bits)
+        ih_res = irls_huber_attack(sub_t, sub_u, B_bound, n_restarts=20, sub_m=sub_m, seed=42 + bits)
+        d_rec, cnt = ih_res[0], ih_res[1]
         if d_rec is not None and cnt >= min_inliers:
             return d_rec, bits, cnt, use_n, "IRLS_HUBER_MSB"
     return None
@@ -1080,7 +1126,7 @@ def run_audit(
         print("ERROR: Too few signatures (need at least 5).")
         return False
 
-    # Step 1: Instant nonce reuse check
+    # Step 1: Instant nonce reuse & H89 GLV-related nonce check
     d_reuse = check_nonce_reuse(data)
     if d_reuse is not None:
         pk = d_to_pubkey_hex(d_reuse)
@@ -1088,6 +1134,16 @@ def run_audit(
         print(f"  [CRITICAL] NONCE REUSE DETECTED (duplicate r)! Exact private key:")
         print(f"      d_key  : 0x{d_reuse:064x}\n      pubkey : {pk}")
         append_hit_log(out_log, csv_path, "NONCE_REUSE", det)
+        return True
+
+    glv_hit = check_glv_related_nonces_h89(data)
+    if glv_hit is not None:
+        d_glv, g_info = glv_hit
+        pk = d_to_pubkey_hex(d_glv)
+        det = f"d_key  : 0x{d_glv:064x}\npubkey : {pk}\n{g_info}"
+        print(f"\n  >>> [HIT H89 GLV-RELATED NONCES] Exact private key recovered in O(1)!")
+        print(f"      d_key  : 0x{d_glv:064x}\n      pubkey : {pk}\n      info   : {g_info}")
+        append_hit_log(out_log, csv_path, "H89_GLV_RELATED", det)
         return True
 
     # Step 1.5: Instant algebraic LCG (k_{i+1} = a*k_i + b) & Linear Step (k_{i+1} = k_i + Delta) check
@@ -1219,11 +1275,28 @@ def run_audit(
                 elif em == "DRIFT_LAG1":
                     et = [(sl_t[i + 1] - sl_t[i]) % N_ORDER for i in range(len(sl_t) - 1)]
                     eu = [(sl_u[i + 1] - sl_u[i]) % N_ORDER for i in range(len(sl_u) - 1)]
+                elif em == "DIFF2_NOISY_STEP":
+                    et = [(sl_t[i + 2] - 2 * sl_t[i + 1] + sl_t[i]) % N_ORDER for i in range(len(sl_t) - 2)]
+                    eu = [(sl_u[i + 2] - 2 * sl_u[i + 1] + sl_u[i]) % N_ORDER for i in range(len(sl_u) - 2)]
+                elif em == "GLV_LAMBDA":
+                    et = [(t * GLV_LAMBDA) % N_ORDER for t in sl_t]
+                    eu = [(u * GLV_LAMBDA) % N_ORDER for u in sl_u]
+                elif em == "GLV_LAMBDA2":
+                    et = [(t * GLV_LAMBDA2) % N_ORDER for t in sl_t]
+                    eu = [(u * GLV_LAMBDA2) % N_ORDER for u in sl_u]
                 else:  # Z_CORR_MINUS
                     sl_z = data["z_list"][w0:w1]
                     et = sl_t
                     eu = [(u - z) % N_ORDER for u, z in zip(sl_u, sl_z)]
                 ex_res = auto_solve_msb_leak(et, eu, d_approx=br["d_approx"])
+                if ex_res is None and em == "DRIFT_LAG1" and len(et) >= 30:
+                    # Unknown constant step Delta cancels in 2nd differences (H78 noisy linear counter!)
+                    et2 = [(et[i + 1] - et[i]) % N_ORDER for i in range(len(et) - 1)]
+                    eu2 = [(eu[i + 1] - eu[i]) % N_ORDER for i in range(len(eu) - 1)]
+                    # Center signed difference noise (-E..+E) by shifting +B/2 inside auto_solve_msb_leak
+                    ex_res = auto_solve_msb_leak(et2, [(u + (N_ORDER >> 9)) % N_ORDER for u in eu2], d_approx=br["d_approx"])
+                    if ex_res is not None:
+                        em = "DIFF2_NOISY_STEP"
                 if ex_res is not None:
                     d_ex, l_bits, n_in, m_chk, m_name = ex_res
                     dt_ex = time.perf_counter() - t0_ex
