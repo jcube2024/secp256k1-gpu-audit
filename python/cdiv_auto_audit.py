@@ -706,21 +706,34 @@ def _dual_lll_worker(args_tup):
 def _run_gpu_xray_batch(
     probes: List[Tuple],
     pool: Optional[ProcessPoolExecutor] = None,
+    horne_prefix: str = "",
 ) -> Dict[str, Dict]:
     """
     Batched multi-probe GPU X-Ray:
-      - Prefers native C++ OpenMP `build/fast_dual_gen` (zero Python/pickle overhead!).
+      - Prefers native C++ POSIX fork-pool `build/fast_dual_gen` (zero Python/pickle overhead!).
       - Falls back to Python `ProcessPoolExecutor` + `fpylll` if C++ binary is absent.
       - Runs ALL probes in ONE single `gpu_dual_xray --multi` CUDA/cuFFT context!
     Each probe tuple: (tag, t_list, u_list, n_subsets, max_h, bkz_beta[, max_loops[, m_override]]).
-    Returns {tag: {"h_snrs": dict, "sub_bins": dict, "hs_snr": float, "hs_sub": float,
-                   "dmf_snr": float, "dmf_sub": float, "n_pairs": int}}.
+    Returns {tag: {"h_snrs", "sub_bins", "hs_snr", "hs_sub", "ccf_deep_snr", "ccf_deep_sub",
+                   "ccf_even_snr", "ccf_even_sub", "dmf_snr", "dmf_sub",
+                   "clean_res_snr", "clean_res_sub", "n_pairs"}} plus optional "_HORNE_STACK".
     """
     fast_gen_bin = os.path.join(REPO_ROOT, "build", "fast_dual_gen")
     xray_bin = os.path.join(REPO_ROOT, "build", "gpu_dual_xray")
     tmp_files = []
     cmd_args = []
     out: Dict[str, Dict] = {}
+
+    def _empty_entry(n_p: int = 0) -> Dict:
+        return {
+            "h_snrs": {}, "sub_bins": {},
+            "hs_snr": 0.0, "hs_sub": 0.0,
+            "ccf_deep_snr": 0.0, "ccf_deep_sub": 0.0,
+            "ccf_even_snr": 0.0, "ccf_even_sub": 0.0,
+            "dmf_snr": 0.0, "dmf_sub": 0.0,
+            "clean_res_snr": 0.0, "clean_res_sub": 0.0,
+            "n_pairs": n_p,
+        }
 
     if os.path.isfile(fast_gen_bin):
         spec_f = tempfile.NamedTemporaryFile("w", suffix=".spec", delete=False)
@@ -732,8 +745,7 @@ def _run_gpu_xray_batch(
             m_ov = pt[7] if len(pt) > 7 else 0
             m_def = 115 if bkz_b >= 28 else (110 if bkz_b >= 20 else 100)
             m = min(m_ov if m_ov > 0 else m_def, len(t_l))
-            out[tag] = {"h_snrs": {}, "sub_bins": {}, "hs_snr": 0.0, "hs_sub": 0.0,
-                        "dmf_snr": 0.0, "dmf_sub": 0.0, "n_pairs": 0}
+            out[tag] = _empty_entry(0)
             if m < 60:
                 continue
             w_bits = 15 if bkz_b >= 20 else (14 if m >= 95 else 12)
@@ -783,8 +795,7 @@ def _run_gpu_xray_batch(
             pairs = []
             for idx in range(s_i, e_i):
                 pairs.extend(results_raw[idx])
-            out[tag] = {"h_snrs": {}, "sub_bins": {}, "hs_snr": 0.0, "hs_sub": 0.0,
-                        "dmf_snr": 0.0, "dmf_sub": 0.0, "n_pairs": len(pairs)}
+            out[tag] = _empty_entry(len(pairs))
             if len(pairs) >= 48:
                 bf = tempfile.NamedTemporaryFile("wb", suffix=".bin", delete=False)
                 for T, phi, w_mf in pairs:
@@ -799,8 +810,13 @@ def _run_gpu_xray_batch(
                 os.remove(p)
         return out
 
+    gpu_cmd = [xray_bin, "--multi"]
+    if horne_prefix:
+        gpu_cmd += ["--horne-prefix", horne_prefix]
+    gpu_cmd += cmd_args
+
     try:
-        proc = subprocess.run([xray_bin, "--multi"] + cmd_args, capture_output=True, text=True)
+        proc = subprocess.run(gpu_cmd, capture_output=True, text=True)
     finally:
         for p in tmp_files:
             if os.path.exists(p):
@@ -810,6 +826,16 @@ def _run_gpu_xray_batch(
     for ln in proc.stdout.splitlines():
         if ln.startswith("PROBE "):
             cur_tag = ln.split()[1]
+        elif ln.startswith("HORNE_STACK "):
+            h_rec = {"windows": 0, "snr": 0.0, "sub_bin": 0.0}
+            for tok in ln.split()[1:]:
+                if tok.startswith("WINDOWS="):
+                    h_rec["windows"] = int(tok.split("=")[1])
+                elif tok.startswith("SNR="):
+                    h_rec["snr"] = float(tok.split("=")[1])
+                elif tok.startswith("SUB_BIN="):
+                    h_rec["sub_bin"] = float(tok.split("=")[1])
+            out["_HORNE_STACK"] = h_rec
         elif cur_tag and ln.startswith("HARM "):
             toks = ln.split()
             h_i = int(toks[1])
@@ -823,12 +849,30 @@ def _run_gpu_xray_batch(
                     out[cur_tag]["hs_snr"] = float(tok.split("=")[1])
                 elif tok.startswith("SUB_BIN="):
                     out[cur_tag]["hs_sub"] = float(tok.split("=")[1])
+        elif cur_tag and ln.startswith("CCF_DEEP "):
+            for tok in ln.split()[1:]:
+                if tok.startswith("SNR="):
+                    out[cur_tag]["ccf_deep_snr"] = float(tok.split("=")[1])
+                elif tok.startswith("SUB_BIN="):
+                    out[cur_tag]["ccf_deep_sub"] = float(tok.split("=")[1])
+        elif cur_tag and ln.startswith("CCF_EVEN "):
+            for tok in ln.split()[1:]:
+                if tok.startswith("SNR="):
+                    out[cur_tag]["ccf_even_snr"] = float(tok.split("=")[1])
+                elif tok.startswith("SUB_BIN="):
+                    out[cur_tag]["ccf_even_sub"] = float(tok.split("=")[1])
         elif cur_tag and ln.startswith("DEEP_MF "):
             for tok in ln.split()[1:]:
                 if tok.startswith("SNR="):
                     out[cur_tag]["dmf_snr"] = float(tok.split("=")[1])
                 elif tok.startswith("SUB_BIN="):
                     out[cur_tag]["dmf_sub"] = float(tok.split("=")[1])
+        elif cur_tag and ln.startswith("CLEAN_RES "):
+            for tok in ln.split()[1:]:
+                if tok.startswith("SNR="):
+                    out[cur_tag]["clean_res_snr"] = float(tok.split("=")[1])
+                elif tok.startswith("SUB_BIN="):
+                    out[cur_tag]["clean_res_sub"] = float(tok.split("=")[1])
     return out
 
 
@@ -862,7 +906,10 @@ def fast_gpu_dual_xray(
     """
     t0 = time.perf_counter()
     THRESH = 5.4
-    HS_THRESH = 4.25  # HARM_SUM clean noise floor is ~2.80 -> 4.25 is >6σ!
+    HS_THRESH = 4.25        # HARM_SUM (CCF_SHARP) clean floor ~2.75 -> >6σ
+    CCF_DEEP_THRESH = 5.15  # CCF_DEEP (h1+0.15*h2) clean floor ~3.5 -> >6σ
+    CCF_EVEN_THRESH = 4.65  # CCF_EVEN (h2+0.5*h4) clean floor ~3.1 -> >6σ (bimodal)
+    HORNE_THRESH = 3.90     # Horne 1986 4-window stack clean floor ~2.5 -> >6σ
     n = len(t_list)
 
     if insane_xray:
@@ -876,14 +923,19 @@ def fast_gpu_dual_xray(
     else:
         prim_beta, prim_loops, prim_subs, prim_m = 20, 1, n_subsets, min(110, n)
 
-    # Stage 1: Primary 8-harmonic + HARM_SUM + DEEP_MF probe
+    # Stage 1: Primary 8-harmonic + HARPS CCF masks + DEEP_MF + 1-step Hogbom CLEAN
     prim = _run_gpu_xray_batch([("PRIMARY", t_list, u_list, prim_subs, 8, prim_beta, prim_loops, prim_m)])["PRIMARY"]
     h_snrs, sub_bins, n_pairs = prim["h_snrs"], prim["sub_bins"], prim["n_pairs"]
     hs_snr, hs_sub = prim["hs_snr"], prim["hs_sub"]
+    ccf_deep_snr, ccf_deep_sub = prim["ccf_deep_snr"], prim["ccf_deep_sub"]
+    ccf_even_snr, ccf_even_sub = prim["ccf_even_snr"], prim["ccf_even_sub"]
     dmf_snr, dmf_sub = prim["dmf_snr"], prim["dmf_sub"]
+    clean_res_snr, clean_res_sub = prim["clean_res_snr"], prim["clean_res_sub"]
+    horne_snr, horne_sub = 0.0, 0.0
 
     if not h_snrs:
-        return {"verdict": "CLEAN", "snr_h1": 0.0, "hs_snr": 0.0, "dmf_snr": 0.0, "suspect": False,
+        return {"verdict": "CLEAN", "snr_h1": 0.0, "hs_snr": 0.0, "ccf_deep_snr": 0.0, "ccf_even_snr": 0.0,
+                "dmf_snr": 0.0, "clean_res_snr": 0.0, "clean_d2_approx": 0, "horne_snr": 0.0, "suspect": False,
                 "best_h": (1, 0.0), "best_div": ("NONE", 0.0),
                 "n_pairs": n_pairs, "sub_bin": 0.0, "d_approx": 0, "win_slice": (0, n),
                 "ext_mode": None, "ext_snr": 0.0, "elapsed_s": time.perf_counter() - t0, "engine": "NONE"}
@@ -896,8 +948,14 @@ def fast_gpu_dual_xray(
     best_div_name, best_div_snr, best_div_bin = "NONE", 0.0, 0.0
     ext_mode, ext_snr, ext_bin = None, 0.0, 0.0
 
-    # Check if PRIMARY already triggered (via h1, h2..8, GPS HARM_SUM, or DEEP_MF!)
-    primary_hit = (best_snr >= THRESH) or (hs_snr >= HS_THRESH) or (dmf_snr >= THRESH)
+    # Check if PRIMARY already triggered (h1..8, HARPS CCF_SHARP/DEEP/EVEN, or DEEP_MF!)
+    primary_hit = (
+        (best_snr >= THRESH)
+        or (hs_snr >= HS_THRESH)
+        or (ccf_deep_snr >= CCF_DEEP_THRESH)
+        or (ccf_even_snr >= CCF_EVEN_THRESH)
+        or (dmf_snr >= THRESH)
+    )
     if not primary_hit:
         # Stage 2: Batch ALL secondary probes into ONE C++ OpenMP call + ONE GPU --multi call!
         sec_probes = []
@@ -947,8 +1005,13 @@ def fast_gpu_dual_xray(
                 sec_probes.append(("Z_CORR_MINUS", t_list, [(u - z) % N_ORDER for u, z in zip(u_list, z_list)], 12, 1, 0))
                 tag_meta["Z_CORR_MINUS"] = ("EXT", "Z_CORR_MINUS")
 
-        sec_res = _run_gpu_xray_batch(sec_probes)
+        sec_res = _run_gpu_xray_batch(sec_probes, horne_prefix=("WIN_MSB_" if n > 250 else ""))
+        if "_HORNE_STACK" in sec_res:
+            horne_snr = sec_res["_HORNE_STACK"]["snr"]
+            horne_sub = sec_res["_HORNE_STACK"]["sub_bin"]
         for tag, r in sec_res.items():
+            if tag == "_HORNE_STACK":
+                continue
             kind, info = tag_meta[tag]
             s1 = r["h_snrs"].get(1, 0.0)
             if kind == "WIN_MSB" and s1 >= THRESH and s1 > snr_h1:
@@ -962,6 +1025,13 @@ def fast_gpu_dual_xray(
 
     dt = time.perf_counter() - t0
     eff_bin = sub_bin
+    msb_hit = (
+        (snr_h1 >= THRESH)
+        or (hs_snr >= HS_THRESH)
+        or (ccf_deep_snr >= CCF_DEEP_THRESH)
+        or (dmf_snr >= THRESH)
+        or (horne_snr >= HORNE_THRESH)
+    )
     if ext_mode is not None:
         verdict = f"EXT_{ext_mode}"
         engine = f"Closed-Loop Extended X-Ray ({ext_mode}) + d_top24 BKZ-24"
@@ -970,28 +1040,42 @@ def fast_gpu_dual_xray(
         verdict = f"MODULAR_{best_div_name}"
         engine = f"Closed-Loop Small C-Divisor ({best_div_name}) + d_top24 BKZ-24"
         eff_bin = best_div_bin
-    elif best_h >= 2 and best_snr >= THRESH and snr_h1 < THRESH and hs_snr < HS_THRESH and dmf_snr < THRESH:
-        verdict = f"NONCONVEX_{best_h}MODAL (h={best_h})"
-        engine = f"Closed-Loop {best_h}x-Scaled MSB + d_top24 BKZ-24"
-    elif snr_h1 >= THRESH or hs_snr >= HS_THRESH or dmf_snr >= THRESH:
+    elif ((best_h >= 2 and best_snr >= THRESH) or ccf_even_snr >= CCF_EVEN_THRESH) and snr_h1 < THRESH and dmf_snr < THRESH:
+        h_nc = 2 if (ccf_even_snr >= CCF_EVEN_THRESH and best_snr < THRESH) else best_h
+        verdict = f"NONCONVEX_{h_nc}MODAL (h={h_nc})"
+        engine = f"Closed-Loop {h_nc}x-Scaled MSB + d_top24 BKZ-24"
+        if ccf_even_snr >= CCF_EVEN_THRESH and best_snr < THRESH:
+            eff_bin = ccf_even_sub
+            best_h = 2
+    elif msb_hit:
         verdict = "MSB_LEAK"
         engine = "Closed-Loop d_top24 + BKZ-24 / IRLS-Huber"
         if dmf_snr >= THRESH and dmf_snr >= snr_h1:
             eff_bin = dmf_sub
+        elif ccf_deep_snr >= CCF_DEEP_THRESH and snr_h1 < THRESH:
+            eff_bin = ccf_deep_sub
         elif hs_snr >= HS_THRESH and snr_h1 < THRESH:
             eff_bin = hs_sub
+        elif horne_snr >= HORNE_THRESH and snr_h1 < THRESH:
+            eff_bin = horne_sub
     else:
         verdict = "CLEAN"
         engine = "NONE"
 
-    suspect = (verdict == "CLEAN") and (hs_snr >= 3.4 or snr_h1 >= 4.2 or dmf_snr >= 4.2)
+    suspect = (verdict == "CLEAN") and (hs_snr >= 3.4 or snr_h1 >= 4.2 or dmf_snr >= 4.2 or ccf_deep_snr >= 4.2)
     d_approx = int(round((eff_bin / float(1 << 23)) * float(N_ORDER))) % N_ORDER
+    clean_d2_approx = int(round((clean_res_sub / float(1 << 23)) * float(N_ORDER))) % N_ORDER if clean_res_snr >= THRESH else 0
 
     return {
         "verdict": verdict,
         "snr_h1": snr_h1,
         "hs_snr": hs_snr,
+        "ccf_deep_snr": ccf_deep_snr,
+        "ccf_even_snr": ccf_even_snr,
         "dmf_snr": dmf_snr,
+        "clean_res_snr": clean_res_snr,
+        "clean_d2_approx": clean_d2_approx,
+        "horne_snr": horne_snr,
         "suspect": suspect,
         "best_h": (best_h, best_snr),
         "best_div": (best_div_name, best_div_snr),
@@ -1381,9 +1465,15 @@ def run_audit(
         bd_name, bd_snr = br["best_div"]
         ext_info = f", ext={br['ext_mode']}({br['ext_snr']:.2f})" if br.get("ext_mode") else ""
         dmf_info = f", dmf={br['dmf_snr']:.2f}" if br.get("dmf_snr", 0.0) > 0.0 else ""
+        ccf_info = f", ccf_d={br.get('ccf_deep_snr', 0.0):.2f}, ccf_e={br.get('ccf_even_snr', 0.0):.2f}" if br.get("ccf_deep_snr", 0.0) > 0.0 else ""
+        horne_info = f", horne={br['horne_snr']:.2f}" if br.get("horne_snr", 0.0) > 0.0 else ""
+        clean_info = f", clean2={br['clean_res_snr']:.2f}" if br.get("clean_res_snr", 0.0) > 0.0 else ""
         print(f"[2.75] GPU Dual-Lattice X-Ray ({br['elapsed_s']:.2f}s, {br['n_pairs']} pairs): "
-              f"verdict={br['verdict']} | h1={br['snr_h1']:.2f}, hs={br['hs_snr']:.2f}{dmf_info}, "
+              f"verdict={br['verdict']} | h1={br['snr_h1']:.2f}, hs={br['hs_snr']:.2f}{dmf_info}{ccf_info}{horne_info}{clean_info}, "
               f"best_h=h{bh_k}({bh_snr:.2f}), best_C={bd_name}({bd_snr:.2f}){ext_info}")
+        if br.get("clean_res_snr", 0.0) >= 5.4:
+            print(f"  >>> [HOGBOM CLEAN 2ND-SIGNAL ALERT] Residual peak SNR={br['clean_res_snr']:.2f} "
+                  f"(possible mixed 2nd key / multi-leak: d2_approx=0x{br['clean_d2_approx']:064x})")
         if br.get("suspect") and suspects_log:
             susp_det = (
                 f"n_sigs={n} | h1={br['snr_h1']:.2f}, hs={br['hs_snr']:.2f}, dmf={br.get('dmf_snr', 0.0):.2f} "
