@@ -98,7 +98,10 @@ python3 audit_cli.py bench wagner_gpu_cub_radix
 python3 python/cdiv_auto_audit.py --self-test
 python3 python/cdiv_auto_audit.py data.csv --use-resnet-v4 --deep-dual --ultra-xray --draws 15000 --out hits.txt
 python3 python/cdiv_auto_audit.py data.csv --dead-zone --suspects suspects.txt --auto-wagner   # 1k-30k sigs (4.5b MSB)
+python3 python/cdiv_auto_audit.py data.csv --lsb --ultra-xray                                 # 5b LSB (C=32) & Split MSB+LSB (3b+3b, C=2..64)
+python3 python/cdiv_auto_audit.py data.csv --full-bits                                        # full 256-bit sliding mid-bit scan (15 shifts)
 python3 python/cdiv_auto_audit.py data.csv --insane-xray                                      # BKZ-36 (max_loops=2) for 150-300 sigs
+python3 python/cdiv_auto_audit.py data.csv --all-scans --out hits.txt                         # full maximum-coverage scan
 python3 python/cdiv_auto_audit.py --dir /path/to/folder --use-resnet-v4 --deep-dual --ultra-xray --out hits.txt
 
 # Standalone v4 FP16 cuFFT (71.1x) & 44-bit GPU BSGS (0.83s) benchmarks

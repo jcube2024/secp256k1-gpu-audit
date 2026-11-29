@@ -893,6 +893,8 @@ def fast_gpu_dual_xray(
     ultra_xray: bool = False,
     dead_zone: bool = False,
     insane_xray: bool = False,
+    lsb_scan: bool = False,
+    full_bits: bool = False,
 ) -> Dict:
     """
     Native C++ OpenMP `fast_dual_gen` + GPU 2^23 cuFFT Matched-Filter X-Ray:
@@ -984,9 +986,21 @@ def fast_gpu_dual_xray(
                 sec_probes.append((tag, [(t * inv_c) % N_ORDER for t in t_list], [(u * inv_c) % N_ORDER for u in u_list], 14, 1, 0))
                 tag_meta[tag] = ("CDIV", d_name)
 
-        # Extended transforms: Mid-Bit shifts, Drift, Diff2, GLV, k-z
+        # Dedicated --lsb scan: C = 2, 4, 8, 16, 32, 64 with full BKZ-20/28
+        # Catches BOTH pure 5-bit LSB (C=32, 0b MSB) AND Split MSB+LSB (e.g. 3b MSB + 3b LSB via C=8)!
+        if lsb_scan:
+            lsb_beta = 28 if (ultra_xray or dead_zone) else 20
+            lsb_subs = 40 if (ultra_xray or dead_zone) else 32
+            for c_val in (2, 4, 8, 16, 32, 64):
+                inv_c = pow(c_val, -1, N_ORDER)
+                tag = f"LSB_C{c_val}"
+                sec_probes.append((tag, [(t * inv_c) % N_ORDER for t in t_list], [(u * inv_c) % N_ORDER for u in u_list], lsb_subs, 1, lsb_beta))
+                tag_meta[tag] = ("CDIV", f"LSB_C={c_val}")
+
+        # Extended transforms: Mid-Bit shifts (3 default or all 15 across 256 bits with --full-bits), Drift, Diff2, GLV, k-z
         if n >= 80:
-            for sh in (32, 64, 96):
+            shifts = tuple(range(16, 256, 16)) if full_bits else (32, 64, 96)
+            for sh in shifts:
                 mul_s = 1 << sh
                 tag = f"MIDBIT_SHIFT{sh}"
                 sec_probes.append((tag, [(t * mul_s) % N_ORDER for t in t_list], [(u * mul_s) % N_ORDER for u in u_list], 12, 1, 0))
@@ -1109,7 +1123,7 @@ def iterative_xray_peel_bits(
     for p in range(1, n_extra_passes + 1):
         t_cur = [((t * invC) % N_ORDER * scale_inv) % N_ORDER for t in t_list]
         u_cur = [(((u + t * d_acc) % N_ORDER) * invC) % N_ORDER for t, u in zip(t_list, u_list)]
-        h_snrs, sbins, _ = _run_gpu_xray_on_tu(t_cur, u_cur, n_subsets=32, max_h=1, bkz_beta=20 if C_div == 1 else 0)
+        h_snrs, sbins, _ = _run_gpu_xray_on_tu(t_cur, u_cur, n_subsets=32, max_h=1, bkz_beta=20)
         snr = h_snrs.get(1, 0.0)
         sub_bin = sbins.get(1, 0.0)
         if snr < 5.0:
@@ -1218,12 +1232,61 @@ def auto_solve_small_cdiv(
     sub_t, sub_u = t_list[:use_n], u_list[:use_n]
     known_bits = 20 if d_approx > 0 else 0
     if d_approx > 0 and n >= 100:
-        d_approx, known_bits = iterative_xray_peel_bits(t_list, u_list, d_approx, n_extra_passes=2, C_div=hint_c)
+        n_peel = 3 if hint_c == 32 else 2
+        d_approx, known_bits = iterative_xray_peel_bits(t_list, u_list, d_approx, n_extra_passes=n_peel, C_div=hint_c)
     W_d = (1 << max(1, known_bits - 2)) if known_bits > 0 else 1
     rem_bits = max(128.0, 256.0 - known_bits + 2.0)
     ta, ua = sub_t[0], sub_u[0]
 
-    for C in (65536, 16384, 4096, 1024, 1000, 256, 192, 64):
+    # 1. If hint_c is a small power of 2 (Split MSB+LSB like 3b MSB + 3b LSB via C=8, or pure 5b LSB C=32):
+    #    try exact shifted difference-lattice BKZ-24 with hint_c first!
+    if hint_c in (2, 4, 8, 16, 32):
+        invC = pow(hint_c, -1, N_ORDER)
+        eff_list = (4, 5) if hint_c == 32 else (8, 6, 5)
+        for eff_bits in eff_list:
+            S_eff = 1 << eff_bits
+            m_diff = min(use_n - 1, max(16, int(math.ceil(rem_bits / float(eff_bits))) + 10))
+            if m_diff < 12:
+                continue
+            dim = m_diff + 2
+            M = IntegerMatrix(dim, dim)
+            for j in range(m_diff):
+                dt = ((sub_t[j + 1] - ta) * invC) % N_ORDER
+                du_raw = (sub_u[j + 1] - ua) % N_ORDER
+                if d_approx > 0:
+                    du_raw = (du_raw + (sub_t[j + 1] - ta) * d_approx) % N_ORDER
+                du = (du_raw * invC) % N_ORDER
+                M[j, j] = N_ORDER * S_eff
+                M[m_diff, j] = dt * S_eff
+                M[m_diff + 1, j] = du * S_eff
+            M[m_diff, m_diff] = W_d
+            W_t = N_ORDER // 2
+            M[m_diff + 1, m_diff + 1] = W_t
+            LLL.reduction(M)
+            BKZ.reduction(M, BKZ.Param(block_size=24, max_loops=2, float_type="ld"))
+            for row in M:
+                w = int(row[m_diff + 1])
+                if abs(w) == W_t:
+                    sgn = 1 if w > 0 else -1
+                    d_delta = sgn * (int(row[m_diff]) // W_d)
+                    d_cand = (d_approx + d_delta) % N_ORDER
+                    r0_est, freq = zk_cdiv_consensus(d_cand, sub_t, sub_u, hint_c)
+                    if freq >= max(20, int(use_n * 0.55)):
+                        # For small C=2..16 (Split MSB+LSB), also verify the combined MSB bound on q_i!
+                        if hint_c <= 16:
+                            msb_b = max(1, eff_bits - int(round(math.log2(hint_c))))
+                            q_lim = N_ORDER >> (eff_bits - 1)
+                            q_ok = sum(
+                                1 for t_i, u_i in zip(sub_t, sub_u)
+                                if (((u_i + t_i * d_cand) % N_ORDER) % hint_c == r0_est)
+                                and ((((u_i + t_i * d_cand) % N_ORDER) - r0_est) // hint_c < q_lim)
+                            )
+                            if q_ok >= max(20, int(use_n * 0.55)):
+                                return d_cand, hint_c, r0_est, q_ok, use_n
+                        else:
+                            return d_cand, hint_c, r0_est, freq, use_n
+
+    for C in (65536, 16384, 4096, 1024, 1000, 256, 192, 64, 32):
         c_bits = math.log2(C)
         m_diff = min(use_n - 1, max(16, int(math.ceil(rem_bits / c_bits)) + 10))
         if m_diff < 12:
@@ -1284,6 +1347,8 @@ def run_audit(
     ultra_xray: bool = False,
     dead_zone: bool = False,
     insane_xray: bool = False,
+    lsb_scan: bool = False,
+    full_bits: bool = False,
     suspects_log: str = "cdiv_audit_suspects.txt",
     auto_wagner: bool = False,
 ) -> bool:
@@ -1450,9 +1515,9 @@ def run_audit(
         return True
     print(f"[2.5] H45 (diff-pairs) & H41 (Near-C-Divisor <=16b jitter): clean ({time.perf_counter() - t0_h:.3f}s).")
 
-    # Step 2.75 (optional --deep-dual / --ultra-xray / --dead-zone / --insane-xray):
-    # Native C++ OpenMP BKZ + GPU 2^23 cuFFT X-Ray + HARM_SUM + DEEP_MF!
-    if (deep_dual or ultra_xray or dead_zone or insane_xray) and n >= 60:
+    # Step 2.75 (optional --deep-dual / --ultra-xray / --dead-zone / --insane-xray / --lsb / --full-bits):
+    # Native C++ POSIX fork-pool BKZ + GPU 2^23 cuFFT X-Ray + HARPS CCF + DEEP_MF + CLEAN + Horne!
+    if (deep_dual or ultra_xray or dead_zone or insane_xray or lsb_scan or full_bits) and n >= 60:
         br = fast_gpu_dual_xray(
             data["t_list"],
             data["u_list"],
@@ -1460,6 +1525,8 @@ def run_audit(
             ultra_xray=ultra_xray,
             dead_zone=dead_zone,
             insane_xray=insane_xray,
+            lsb_scan=lsb_scan,
+            full_bits=full_bits,
         )
         bh_k, bh_snr = br["best_h"]
         bd_name, bd_snr = br["best_div"]
@@ -1589,7 +1656,15 @@ def run_audit(
                     return True
             elif br["verdict"].startswith("MODULAR_"):
                 t0_sc = time.perf_counter()
-                hc = 192 if "192" in br["verdict"] else (1000 if "1000" in br["verdict"] else 64)
+                v_str = br["verdict"]
+                if "LSB_C=" in v_str:
+                    hc = int(v_str.split("LSB_C=")[1].split()[0])
+                elif "192" in v_str:
+                    hc = 192
+                elif "1000" in v_str:
+                    hc = 1000
+                else:
+                    hc = 64
                 sc_res = auto_solve_small_cdiv(sl_t, sl_u, d_approx=br["d_approx"], hint_c=hc)
                 if sc_res is not None:
                     d_sc, c_sc, r0_sc, n_in, m_chk = sc_res
@@ -1780,6 +1855,9 @@ def main():
     ap.add_argument("--ultra-xray", action="store_true", help="Ultra-deep BKZ-28 GPU X-Ray (catches 4.75b MSB on 150 sigs; auto dead-zone on >=1000 sigs)")
     ap.add_argument("--dead-zone", action="store_true", help="Dead-Zone Closer (256-384 independent BKZ-28 subsets + DEEP_MF for 1k-30k sigs, 4.0-4.5b MSB)")
     ap.add_argument("--insane-xray", action="store_true", help="Insane BKZ-36 (max_loops=2, m=115) single-file deep X-Ray for 150-300 sigs")
+    ap.add_argument("--lsb", action="store_true", help="Isolated LSB & Split MSB+LSB X-Ray (C=2,4,8,16,32,64 with BKZ-20/28 + closed-loop solver)")
+    ap.add_argument("--full-bits", action="store_true", help="Full 256-bit Mid-Bit sliding window X-Ray (all 15 shifts 16..240 step 16)")
+    ap.add_argument("--all-scans", action="store_true", help="Enable full coverage (--deep-dual --ultra-xray --lsb --full-bits --auto-wagner)")
     ap.add_argument("--suspects", type=str, default="cdiv_audit_suspects.txt", help="Log grey-zone suspects (hs>=3.4 or h1/dmf>=4.2) to this file")
     ap.add_argument("--auto-wagner", action="store_true", help="Enable Echelon-3 3.0-bit Wagner 8-sum advisory/integration for >=50k sig files")
     ap.add_argument("--keep-scored", action="store_true", help="Keep generated *.toroid_scored.csv files on disk")
@@ -1789,6 +1867,13 @@ def main():
     if args.self_test or (not args.target and not args.dir_path):
         run_self_test()
         return
+
+    if args.all_scans:
+        args.deep_dual = True
+        args.ultra_xray = True
+        args.lsb = True
+        args.full_bits = True
+        args.auto_wagner = True
 
     extra = []
     if args.extra_c:
@@ -1830,6 +1915,8 @@ def main():
                 ultra_xray=args.ultra_xray,
                 dead_zone=args.dead_zone,
                 insane_xray=args.insane_xray,
+                lsb_scan=args.lsb,
+                full_bits=args.full_bits,
                 suspects_log=args.suspects,
                 auto_wagner=args.auto_wagner,
             )
@@ -1859,6 +1946,8 @@ def main():
         ultra_xray=args.ultra_xray,
         dead_zone=args.dead_zone,
         insane_xray=args.insane_xray,
+        lsb_scan=args.lsb,
+        full_bits=args.full_bits,
         suspects_log=args.suspects,
         auto_wagner=args.auto_wagner,
     )
