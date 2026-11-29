@@ -139,7 +139,10 @@ def extract_structural_features(
     f_lag1 = _corr_z(xs_u[:-1], xs_u[1:])
     f_lag2 = _corr_z(xs_u[:-2], xs_u[2:])
     ds = np.diff(xs_u)
-    f_lag1_ds = _corr_z(ds[:-1], ds[1:])
+    sd_ds = float(np.std(ds[:-1])) * float(np.std(ds[1:]))
+    r_ds = float(np.mean((ds[:-1] - np.mean(ds[:-1])) * (ds[1:] - np.mean(ds[1:])))) / sd_ds if sd_ds > 1e-12 else -0.5
+    # Theoretical lag-1 autocorr of white-noise first differences is -0.5 (size-invariant Z!)
+    f_lag1_ds = abs(r_ds + 0.5) * math.sqrt(float(len(ds) - 1))
 
     ang = 2.0 * math.pi * xs_u
     f_ray1 = float(abs(np.sum(np.exp(1j * ang)))) / sqrt_n
@@ -147,9 +150,11 @@ def extract_structural_features(
     ang_d = 2.0 * math.pi * ((np.diff(xs_u)) % 1.0)
     f_ray_ds = float(abs(np.sum(np.exp(1j * ang_d)))) / math.sqrt(float(max(1, len(ang_d))))
 
-    counts_b = np.bincount(np.array([sv & 0xFF for sv in S], dtype=np.int32), minlength=256)
-    probs_b = counts_b[counts_b > 0] / float(n)
-    f_lsb_ent = float(-np.sum(probs_b * np.log2(probs_b)))
+    # Size-invariant Miller-Madow unbiased entropy of least-significant nibble (16 bins -> exact for any n >= 64)
+    counts_b = np.bincount(np.array([sv & 0x0F for sv in S], dtype=np.int32), minlength=16)
+    nz_b = counts_b[counts_b > 0]
+    probs_b = nz_b / float(n)
+    f_lsb_ent = float(-np.sum(probs_b * np.log2(probs_b))) + (len(nz_b) - 1.0) / (2.0 * n * math.log(2.0))
 
     best_mod_z = 0.0
     for pm in (3, 5, 7, 16, 64):
@@ -162,7 +167,11 @@ def extract_structural_features(
     f_cross_sz = _corr_z(xs_u, xz)
     all_bits = np.unpackbits(np.frombuffer(raw_b, dtype=np.uint8)).reshape(m_b, 248)
     f_bit_pop_z = float(np.max(np.abs(np.mean(all_bits, axis=0) - 0.5))) * 2.0 * math.sqrt(float(m_b))
-    f_ks_r = _ks_z(np.array([float(rv % modulus) * inv_m for rv in r_list[:n]], dtype=np.float64)) if (r_list and len(r_list) >= n) else 0.85
+    if r_list and len(r_list) >= n:
+        r_idx = np.linspace(0, len(r_list) - 1, n, dtype=int) if len(r_list) > n else range(n)
+        f_ks_r = _ks_z(np.array([float(r_list[i] % modulus) * inv_m for i in r_idx], dtype=np.float64))
+    else:
+        f_ks_r = 0.85
 
     return np.array([
         f_ks_s, f_ks_z, f_perm, f_zlib, f_markov_z,

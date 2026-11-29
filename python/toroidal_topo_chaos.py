@@ -263,15 +263,24 @@ def tda_torus_persistence_scan(
     Detects rings, spirals, 1D manifolds, and forbidden holes even when 1D marginals are uniform!
     """
     t0 = time.perf_counter()
-    xr = _to_unit_angles(r_list[:max_n])
-    xs = _canonical_s_angles(s_list[:max_n])
-    n = len(xr)
-    if n < 40:
+    tot = min(len(r_list), len(s_list))
+    if tot < 40:
         return {"anomaly": False, "max_z": 0.0, "best_plane": "none", "elapsed_s": time.perf_counter() - t0}
+    # For T2_r_s, use stratified sampling across the entire file so r-sorted CSVs (tot > max_n)
+    # don't create an artificial empty band [max_n/tot, 1.0) on T^2!
+    if tot > max_n:
+        idx_s = np.linspace(0, tot - 1, max_n, dtype=int)
+        xr_rs = _to_unit_angles([r_list[i] for i in idx_s])
+        xs_rs = _canonical_s_angles([s_list[i] for i in idx_s])
+    else:
+        xr_rs = _to_unit_angles(r_list[:tot])
+        xs_rs = _canonical_s_angles(s_list[:tot])
+    xr_seq = _to_unit_angles(r_list[: min(tot, max_n)])
+    n = len(xr_rs)
 
-    planes = [("T2_r_s", np.stack([xr, xs], axis=1))]
-    if not _is_monotone_sorted(xr):
-        planes.append(("T2_lag1_r", np.stack([xr[:-1], xr[1:]], axis=1)))
+    planes = [("T2_r_s", np.stack([xr_rs, xs_rs], axis=1))]
+    if not _is_monotone_sorted(xr_seq):
+        planes.append(("T2_lag1_r", np.stack([xr_seq[:-1], xr_seq[1:]], axis=1)))
 
     # Calibrate exact matched-N uniform T^2 null (24 fast Monte Carlo draws, < 25 ms!)
     rng = np.random.default_rng(202605)
