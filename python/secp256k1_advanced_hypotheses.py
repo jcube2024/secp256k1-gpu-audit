@@ -582,6 +582,102 @@ def check_x63_even_odd_coherence_secp(
     return out
 
 
+def check_cross_window_bin_stacking_secp(
+    t_list: List[int],
+    u_list: List[int],
+    xray_batch_fn: Callable,
+    n_windows: int = 6,
+    bin_tol: int = 96,
+    min_win_snr: float = 3.5,
+    min_agree: int = 3,
+) -> Dict:
+    """
+    X64: Cross-Window Coherent Bin-Stacking (RAW + Intra-Window DIFF) across K non-overlapping windows on secp256k1!
+    Detects weak stationary leaks (below single-pass 5.4 sigma) AND drifting-center leaks
+    (different unknown nonce center c_m per window, eliminated by intra-window differences).
+    """
+    n = len(t_list)
+    out = {
+        "coherent": False,
+        "mode": "",
+        "agree_count": 0,
+        "n_windows": 0,
+        "mean_snr": 0.0,
+        "combined_snr": 0.0,
+        "d_approx": 0,
+        "windows_used": [],
+    }
+    if n < 320:
+        return out
+    k_win = max(4, min(n_windows, n // 80))
+    win_len = n // k_win
+    out["n_windows"] = k_win
+
+    probes = []
+    for wi in range(k_win):
+        st = wi * win_len
+        en = st + win_len
+        wt, wu = t_list[st:en], u_list[st:en]
+        m_w = min(90, max(75, len(wt) - 4))
+        probes.append((f"CW_RAW_{wi}", wt, wu, 20, 1, 20, 1, m_w))
+        dt = [(wt[j + 1] - wt[j]) % SECP_N for j in range(len(wt) - 1)]
+        du = [(wu[j + 1] - wu[j]) % SECP_N for j in range(len(wu) - 1)]
+        probes.append((f"CW_DIFF_{wi}", dt, du, 20, 1, 20, 1, min(90, max(75, len(dt) - 4))))
+
+    rmap = xray_batch_fn(probes)
+    fft_n = float(1 << 23)
+
+    best_hit = None
+    for mode in ("RAW", "DIFF"):
+        pts = []
+        for wi in range(k_win):
+            r = rmap.get(f"CW_{mode}_{wi}", {})
+            sh1 = float(r.get("h_snrs", {}).get(1, 0.0))
+            sdmf = float(r.get("dmf_snr", 0.0))
+            if sh1 >= sdmf:
+                snr_w = sh1
+                bin_w = float(r.get("sub_bins", {}).get(1, 0.0))
+            else:
+                snr_w = sdmf
+                bin_w = float(r.get("dmf_sub", 0.0))
+            if snr_w >= min_win_snr:
+                pts.append((wi, snr_w, bin_w))
+
+        for i in range(len(pts)):
+            b0 = pts[i][2]
+            cluster = []
+            for wi, sw, bw in pts:
+                diff = abs(bw - b0)
+                if min(diff, fft_n - diff) <= float(bin_tol):
+                    cluster.append((wi, sw, bw))
+            if len(cluster) >= min_agree:
+                comb = math.sqrt(sum(sw * sw for _, sw, _ in cluster))
+                mean_s = sum(sw for _, sw, _ in cluster) / float(len(cluster))
+                sx = sum(sw * math.cos(2.0 * math.pi * bw / fft_n) for _, sw, bw in cluster)
+                sy = sum(sw * math.sin(2.0 * math.pi * bw / fft_n) for _, sw, bw in cluster)
+                ang = math.atan2(sy, sx)
+                if ang < 0.0:
+                    ang += 2.0 * math.pi
+                avg_b = (ang / (2.0 * math.pi)) * fft_n
+                d_ap = int(round((avg_b / fft_n) * float(SECP_N))) % SECP_N
+                cand = (len(cluster), comb, mode, mean_s, d_ap, [wi for wi, _, _ in cluster])
+                if best_hit is None or (cand[0], cand[1]) > (best_hit[0], best_hit[1]):
+                    best_hit = cand
+
+    if best_hit is not None:
+        agree_c, comb, mode, mean_s, d_ap, w_used = best_hit
+        out.update({
+            "coherent": True,
+            "mode": mode,
+            "agree_count": agree_c,
+            "mean_snr": mean_s,
+            "combined_snr": comb,
+            "d_approx": d_ap,
+            "windows_used": w_used,
+        })
+    return out
+
+
 def scan_local_burst_and_changepoint_secp(
     t_list: List[int], u_list: List[int], xray_batch_fn: Callable, win_size: int = 80, snr_thresh: float = 5.4
 ) -> Dict:

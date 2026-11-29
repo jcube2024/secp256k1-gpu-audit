@@ -1715,6 +1715,35 @@ def run_audit(
                         return True
             except Exception:
                 pass
+        # X64 Cross-Window Coherent Bin-Stacking (RAW + Intra-Window DIFF across K=4..6 windows)
+        if br["verdict"] == "CLEAN" and n >= 320:
+            try:
+                import secp256k1_advanced_hypotheses as sah
+                cw = sah.check_cross_window_bin_stacking_secp(data["t_list"], data["u_list"], _run_gpu_xray_batch)
+                if cw["coherent"]:
+                    print(
+                        f"  >>> [X64 CROSS-WINDOW COHERENT HIT!] mode={cw['mode']} | {cw['agree_count']}/{cw['n_windows']} windows agreed "
+                        f"| mean_SNR={cw['mean_snr']:.2f} | combined={cw['combined_snr']:.2f} -> launching solver!"
+                    )
+                    if cw["mode"] == "DIFF":
+                        dt_all = [(data["t_list"][i + 1] - data["t_list"][i]) % N_ORDER for i in range(n - 1)]
+                        du_all = [(data["u_list"][i + 1] - data["u_list"][i]) % N_ORDER for i in range(n - 1)]
+                        cw_res = auto_solve_msb_leak(dt_all, du_all, d_approx=cw["d_approx"])
+                    else:
+                        cw_res = auto_solve_msb_leak(data["t_list"], data["u_list"], d_approx=cw["d_approx"])
+                    if cw_res is not None and verify_secp_key(cw_res[0], data, 4):
+                        d_cw = cw_res[0]
+                        det_cw = f"d_key  : 0x{d_cw:064x}\npubkey : {d_to_pubkey_hex(d_cw)}\nMethod : X64_CROSS_WINDOW_{cw['mode']}"
+                        print(f"\n  >>> [HIT X64 CROSS-WINDOW {cw['mode']}] SOLVED!\n      d_key  : 0x{d_cw:064x}")
+                        append_hit_log(out_log, csv_path, f"X64_CROSS_WINDOW_{cw['mode']}", det_cw)
+                        return True
+                    if suspects_log:
+                        append_hit_log(
+                            suspects_log, csv_path, f"X64_CROSS_WINDOW_{cw['mode']}",
+                            f"agree={cw['agree_count']}/{cw['n_windows']}, mean_snr={cw['mean_snr']:.2f}, d_approx=0x{cw['d_approx']:064x}",
+                        )
+            except Exception:
+                pass
         # N43/N44 Local RNG Burst & Changepoint Scanner on CLEAN files with >= 220 sigs
         if br["verdict"] == "CLEAN" and n >= 220:
             try:
