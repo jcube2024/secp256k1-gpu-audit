@@ -345,8 +345,11 @@ def build_c_catalog(extra_c: List[int]) -> List[Tuple[str, int]]:
     for fam_name in ("5N-21", "5N+7", "6N+1", "N+1", "N-1"):
         catalog.append((f"smooth_{fam_name}", fams[fam_name]["C_smooth"]))
 
-    # 4. Decimal / timestamp / hardware counter divisors
+    # 4. Repeated-half / buffer-copy divisors (x||x 128b, 64b, 32b) + decimal/hardware divisors
     catalog.extend([
+        ("rep128_2p128p1", (1 << 128) + 1),
+        ("rep64_quad", (1 << 192) + (1 << 128) + (1 << 64) + 1),
+        ("rep32_oct", sum(1 << (32 * i) for i in range(8))),
         ("dec_1e12", 10 ** 12),
         ("dec_1e9", 10 ** 9),
         ("day_ms_86400000", 86_400_000),
@@ -706,16 +709,21 @@ def _run_gpu_xray_on_tu(
 
 
 def fast_gpu_dual_xray(
-    t_list: List[int], u_list: List[int], n_subsets: int = 48, probe_small_c: bool = True
+    t_list: List[int],
+    u_list: List[int],
+    n_subsets: int = 48,
+    probe_small_c: bool = True,
+    z_list: Optional[List[int]] = None,
 ) -> Dict:
     """
     Deep 16-core BKZ-20 + GPU 2^23 cuFFT Matched-Filter X-Ray (8x oversampled, h=1..8):
-      - Breaks down to 5.0-bit hidden MSB leaks (~2.7s on 16 cores + RTX 3050, SNR ~9.7)
-        and extracts ~24 exact top bits of private key d via parabolic SUB_BIN!
-      - Symbiosis #2: on large files (n > 250), scans localized 150-sig windows for BOTH
-        MSB AND small C=64..2^19 bursts buried in 90%+ clean noise!
-      - Symbiosis #3: probes small hidden C-Divisors (C=64 covering all 2^6..2^19,
-        C=192 for N-1 smooth, C=1000 for decimal) even with UNKNOWN common remainder r_0!
+      - Breaks down to 5.0-bit hidden MSB leaks (~2.7s, SNR ~9.7, ~24 top bits of d).
+      - Symbiosis #2: localized 150-sig window scan for MSB & C=64 bursts in 90% noise.
+      - Symbiosis #3: small hidden C-Divisors (C=64 covering 2^6..2^19, C=192, C=1000).
+      - Extended X-Ray transforms:
+          * Mid-bit word-boundary shifts (2^32, 2^64, 2^96 mod N -> stuck bits at 224, 192, 160)
+          * Lag-1 nonce drift (k_{i+1} - k_i small -> slow/drifting PRNG)
+          * Message-hash correlation (k_i - z_i small -> weak deterministic nonce)
     """
     t0 = time.perf_counter()
     THRESH = 5.4
@@ -723,13 +731,16 @@ def fast_gpu_dual_xray(
     if not h_snrs:
         return {"verdict": "CLEAN", "snr_h1": 0.0, "best_h": (1, 0.0), "best_div": ("NONE", 0.0),
                 "n_pairs": n_pairs, "sub_bin": 0.0, "d_approx": 0, "win_slice": (0, len(t_list)),
-                "elapsed_s": time.perf_counter() - t0, "engine": "NONE"}
+                "ext_mode": None, "elapsed_s": time.perf_counter() - t0, "engine": "NONE"}
 
     snr_h1 = h_snrs.get(1, 0.0)
     best_h = max(h_snrs, key=lambda k: h_snrs[k])
     best_snr = h_snrs[best_h]
     sub_bin = sub_bins.get(best_h, 0.0)
     win_slice = (0, len(t_list))
+    ext_mode = None
+    ext_snr = 0.0
+    ext_bin = 0.0
 
     # Symbiosis #2: Localized window X-Ray on large files (catches short 150-sig MSB or C=64 bursts!)
     n = len(t_list)
@@ -764,7 +775,7 @@ def fast_gpu_dual_xray(
                     break
 
     # Symbiosis #3: Global small C-Divisor probes if not already triggered
-    if probe_small_c and snr_h1 < THRESH and best_div_snr < THRESH:
+    if probe_small_c and best_snr < THRESH and best_div_snr < THRESH:
         for d_name, c_val in (("C=64(2^6..2^19)", 64), ("C=192(N-1)", 192), ("C=1000(dec)", 1000)):
             inv_c = pow(c_val, -1, N_ORDER)
             t_div = [(t * inv_c) % N_ORDER for t in t_list]
@@ -776,9 +787,36 @@ def fast_gpu_dual_xray(
                 best_div_name = d_name
                 best_div_bin = d_sbins.get(1, 0.0)
 
+    # Extended X-Ray transforms: Mid-bit shifts (2^32, 2^64, 2^96), Lag-1 drift, and k - z correlation!
+    if best_snr < THRESH and best_div_snr < THRESH and n >= 80:
+        ext_probes = []
+        for sh in (32, 64, 96):
+            mul_s = 1 << sh
+            ext_probes.append((f"MIDBIT_SHIFT{sh}", [(t * mul_s) % N_ORDER for t in t_list], [(u * mul_s) % N_ORDER for u in u_list]))
+        ext_probes.append((
+            "DRIFT_LAG1",
+            [(t_list[i + 1] - t_list[i]) % N_ORDER for i in range(n - 1)],
+            [(u_list[i + 1] - u_list[i]) % N_ORDER for i in range(n - 1)],
+        ))
+        if z_list is not None and len(z_list) == n:
+            ext_probes.append(("Z_CORR_MINUS", t_list, [(u - z) % N_ORDER for u, z in zip(u_list, z_list)]))
+        for ename, et, eu in ext_probes:
+            es, ebins, ep = _run_gpu_xray_on_tu(et, eu, n_subsets=16, max_h=1, bkz_beta=0)
+            s1 = es.get(1, 0.0)
+            if s1 >= THRESH and s1 > ext_snr:
+                ext_snr = s1
+                ext_mode = ename
+                ext_bin = ebins.get(1, 0.0)
+                n_pairs = ep
+                break
+
     dt = time.perf_counter() - t0
     eff_bin = sub_bin
-    if best_div_snr >= THRESH and best_div_snr > best_snr * 1.15:
+    if ext_mode is not None:
+        verdict = f"EXT_{ext_mode}"
+        engine = f"Closed-Loop Extended X-Ray ({ext_mode}) + d_top24 BKZ-24"
+        eff_bin = ext_bin
+    elif best_div_snr >= THRESH and best_div_snr > best_snr * 1.15:
         verdict = f"MODULAR_{best_div_name}"
         engine = f"Closed-Loop Small C-Divisor ({best_div_name}) + d_top24 BKZ-24"
         eff_bin = best_div_bin
@@ -799,6 +837,8 @@ def fast_gpu_dual_xray(
         "snr_h1": snr_h1,
         "best_h": (best_h, best_snr),
         "best_div": (best_div_name, best_div_snr),
+        "ext_mode": ext_mode,
+        "ext_snr": ext_snr,
         "h_snrs": h_snrs,
         "n_pairs": n_pairs,
         "sub_bin": eff_bin,
@@ -1152,22 +1192,53 @@ def run_audit(
         return True
     print(f"[2.5] H45 (diff-pairs) & H41 (Near-C-Divisor <=16b jitter): clean ({time.perf_counter() - t0_h:.3f}s).")
 
-    # Step 2.75 (optional --deep-dual): Fast 16-core LLL + GPU cuFFT X-Ray inside hidden k_i + Closed-Loop Auto-Solver!
+    # Step 2.75 (optional --deep-dual): Fast 16-core BKZ-20 + GPU 2^23 cuFFT X-Ray + Closed-Loop Auto-Solver!
     if deep_dual and n >= 60:
-        br = fast_gpu_dual_xray(data["t_list"], data["u_list"])
+        br = fast_gpu_dual_xray(data["t_list"], data["u_list"], z_list=data["z_list"])
         bh_k, bh_snr = br["best_h"]
         bd_name, bd_snr = br["best_div"]
+        ext_info = f", ext={br['ext_mode']}({br['ext_snr']:.2f})" if br.get("ext_mode") else ""
         print(f"[2.75] GPU Dual-Lattice X-Ray ({br['elapsed_s']:.2f}s, {br['n_pairs']} pairs): "
-              f"verdict={br['verdict']} | h1={br['snr_h1']:.2f}, best_h=h{bh_k}({bh_snr:.2f}), best_C={bd_name}({bd_snr:.2f})")
+              f"verdict={br['verdict']} | h1={br['snr_h1']:.2f}, best_h=h{bh_k}({bh_snr:.2f}), best_C={bd_name}({bd_snr:.2f}){ext_info}")
         if br["verdict"] != "CLEAN":
             det = (
                 f"verdict={br['verdict']} | recommended_engine={br['engine']}\n"
-                f"snr_h1={br['snr_h1']:.2f}, best_h=h{bh_k}({bh_snr:.2f}), pairs={br['n_pairs']}"
+                f"snr_h1={br['snr_h1']:.2f}, best_h=h{bh_k}({bh_snr:.2f}), best_C={bd_name}({bd_snr:.2f}){ext_info}"
             )
             print(f"  >>> [GPU DUAL X-RAY ALERT] {br['verdict']} -> launching closed-loop solver...")
             w0, w1 = br["win_slice"]
             sl_t, sl_u = data["t_list"][w0:w1], data["u_list"][w0:w1]
-            if br["verdict"] == "MSB_LEAK":
+            if br["verdict"].startswith("EXT_"):
+                t0_ex = time.perf_counter()
+                em = br["ext_mode"]
+                if em.startswith("MIDBIT_SHIFT"):
+                    sh = int(em.replace("MIDBIT_SHIFT", ""))
+                    mul_s = 1 << sh
+                    et = [(t * mul_s) % N_ORDER for t in sl_t]
+                    eu = [(u * mul_s) % N_ORDER for u in sl_u]
+                elif em == "DRIFT_LAG1":
+                    et = [(sl_t[i + 1] - sl_t[i]) % N_ORDER for i in range(len(sl_t) - 1)]
+                    eu = [(sl_u[i + 1] - sl_u[i]) % N_ORDER for i in range(len(sl_u) - 1)]
+                else:  # Z_CORR_MINUS
+                    sl_z = data["z_list"][w0:w1]
+                    et = sl_t
+                    eu = [(u - z) % N_ORDER for u, z in zip(sl_u, sl_z)]
+                ex_res = auto_solve_msb_leak(et, eu, d_approx=br["d_approx"])
+                if ex_res is not None:
+                    d_ex, l_bits, n_in, m_chk, m_name = ex_res
+                    dt_ex = time.perf_counter() - t0_ex
+                    det_s = (
+                        f"d_key     : 0x{d_ex:064x}\n"
+                        f"pubkey    : {d_to_pubkey_hex(d_ex)}\n"
+                        f"Method    : {em} -> {m_name} ({l_bits}b effective)\n"
+                        f"Consensus : {n_in} / {m_chk} inliers"
+                    )
+                    print(f"\n  >>> [HIT CLOSED-LOOP {em}] SOLVED in {dt_ex:.2f}s!")
+                    for ln in det_s.splitlines():
+                        print("     ", ln)
+                    append_hit_log(out_log, csv_path, f"CLOSED_LOOP_{em}", det_s)
+                    return True
+            elif br["verdict"] == "MSB_LEAK":
                 t0_msb = time.perf_counter()
                 msb_res = auto_solve_msb_leak(sl_t, sl_u, d_approx=br["d_approx"])
                 if msb_res is not None:
