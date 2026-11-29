@@ -18,7 +18,9 @@ TARGETS := \
 	$(BUILD_DIR)/g6k_batched_cufft_solver \
 	$(BUILD_DIR)/g6k_hybrid_predicate_solver \
 	$(BUILD_DIR)/bench_csr_v4_fp16_multibatch \
-	$(BUILD_DIR)/gpu_bsgs_44bit
+	$(BUILD_DIR)/gpu_bsgs_44bit \
+	$(BUILD_DIR)/cdiv_ransac_lll_gpu \
+	$(BUILD_DIR)/gpu_dual_xray
 
 .PHONY: all clean test
 
@@ -71,6 +73,12 @@ $(BUILD_DIR)/bench_csr_v4_fp16_multibatch: cuda/bench_csr_v4_fp16_multibatch.cu
 
 $(BUILD_DIR)/gpu_bsgs_44bit: cuda/gpu_bsgs_44bit.cu
 	$(NVCC) -O3 -arch=$(ARCH) $< -o $@
+
+$(BUILD_DIR)/cdiv_ransac_lll_gpu: cuda/cdiv_ransac_lll_gpu.cu
+	$(NVCC) -O3 -arch=$(ARCH) $< -o $@ -lsecp256k1
+
+$(BUILD_DIR)/gpu_dual_xray: cuda/gpu_dual_xray.cu
+	$(NVCC) -O3 -arch=$(ARCH) $< -o $@ -lcufft
 
 test:
 	python3 audit_cli.py catalog

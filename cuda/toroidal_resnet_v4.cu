@@ -641,6 +641,61 @@ struct ToroidalResNetV3 {
         cudaFree(dOut); cudaFree(dG3); cudaFree(dG2); cudaFree(dG1); cudaFree(dGX); cudaFree(dLoss); cudaFree(dCorr);
         return best_va;
     }
+
+    // Batched GPU inference: returns sigmoid probability p_i in (0, 1) for every row in X_in
+    std::vector<float> predict_probs(const std::vector<float>& X_in, int B = 512) {
+        int N_in = (int)(X_in.size() / D0);
+        std::vector<float> probs(N_in, 0.5f);
+        if (N_in <= 0) return probs;
+        int Bs = std::min(B, N_in);
+        float *dX_all, *dXraw, *dXg, *dy_dummy, *dH1, *dP1, *dM1, *dH2, *dP2, *dM2, *dH2res, *dOut;
+        int *dIdx;
+        cudaMalloc(&dX_all, (size_t)N_in * D0 * sizeof(float));
+        cudaMalloc(&dy_dummy, (size_t)N_in * sizeof(float));
+        cudaMalloc(&dIdx, (size_t)N_in * sizeof(int));
+        cudaMalloc(&dXraw, (size_t)Bs * D0 * sizeof(float));
+        cudaMalloc(&dXg, (size_t)Bs * D0 * sizeof(float));
+        cudaMalloc(&dH1, (size_t)Bs * D1 * sizeof(float));
+        cudaMalloc(&dP1, (size_t)Bs * D1 * sizeof(float));
+        cudaMalloc(&dM1, (size_t)Bs * D1 * sizeof(float));
+        cudaMalloc(&dH2, (size_t)Bs * D1 * sizeof(float));
+        cudaMalloc(&dP2, (size_t)Bs * D1 * sizeof(float));
+        cudaMalloc(&dM2, (size_t)Bs * D1 * sizeof(float));
+        cudaMalloc(&dH2res, (size_t)Bs * D1 * sizeof(float));
+        cudaMalloc(&dOut, (size_t)Bs * sizeof(float));
+
+        cudaMemcpy(dX_all, X_in.data(), (size_t)N_in * D0 * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemset(dy_dummy, 0, (size_t)N_in * sizeof(float));
+        std::vector<int> idxs(N_in);
+        for (int i = 0; i < N_in; ++i) idxs[i] = i;
+        cudaMemcpy(dIdx, idxs.data(), (size_t)N_in * sizeof(int), cudaMemcpyHostToDevice);
+
+        float h_b3 = 0.0f;
+        cudaMemcpy(&h_b3, b3, sizeof(float), cudaMemcpyDeviceToHost);
+        std::vector<float> hOut(Bs);
+
+        for (int off = 0; off < N_in; off += Bs) {
+            int cur = std::min(Bs, N_in - off);
+            gather_batch_gate_kernel<<<(cur * D0 + 255) / 256, 256>>>(dX_all, dy_dummy, dIdx + off, gate, dXraw, dXg, dy_dummy, cur, D0);
+            gemm(false, false, cur, D1, D0, dXg, W1, dH1);
+            bias_silu_dropout<<<(cur * D1 + 255) / 256, 256>>>(dH1, b1, dP1, dM1, cur, D1, 0.0f, 0, false);
+            gemm(false, false, cur, D1, D1, dH1, W2, dH2);
+            bias_silu_dropout<<<(cur * D1 + 255) / 256, 256>>>(dH2, b2, dP2, dM2, cur, D1, 0.0f, 0, false);
+            cudaMemcpy(dH2res, dH2, (size_t)cur * D1 * sizeof(float), cudaMemcpyDeviceToDevice);
+            add_scaled_kernel<<<(cur * D1 + 255) / 256, 256>>>(dH2res, dH1, 0.5f, cur * D1);
+            gemm(false, false, cur, 1, D1, dH2res, W3, dOut);
+            cudaMemcpy(hOut.data(), dOut, (size_t)cur * sizeof(float), cudaMemcpyDeviceToHost);
+            for (int i = 0; i < cur; ++i) {
+                float logit = hOut[i] + h_b3;
+                probs[off + i] = 1.0f / (1.0f + std::exp(-std::max(-20.0f, std::min(20.0f, logit))));
+            }
+        }
+
+        cudaFree(dX_all); cudaFree(dy_dummy); cudaFree(dIdx);
+        cudaFree(dXraw); cudaFree(dXg); cudaFree(dH1); cudaFree(dP1); cudaFree(dM1);
+        cudaFree(dH2); cudaFree(dP2); cudaFree(dM2); cudaFree(dH2res); cudaFree(dOut);
+        return probs;
+    }
 };
 
 // mode=0: pure valid secp256k1; mode=1: Lag-8 HSM correlation (25%);
@@ -727,11 +782,14 @@ int main(int argc, char** argv) {
         return 1;
     }
     bool self_test = (std::string(argv[1]) == "--self-test");
-    size_t N = (argc > 2) ? std::strtoull(argv[2], nullptr, 10) : (self_test ? 24000ULL : 100000ULL);
+    size_t N = (argc > 2 && argv[2][0] != '-') ? std::strtoull(argv[2], nullptr, 10) : (self_test ? 24000ULL : 100000ULL);
     bool real_only = false, do_shuffle = false;
-    for (int a = 3; a < argc; ++a) {
-        if (std::string(argv[a]) == "--real-only") real_only = true;
-        if (std::string(argv[a]) == "--shuffle") do_shuffle = true;
+    std::string score_csv_out;
+    for (int a = 2; a < argc; ++a) {
+        std::string arg = argv[a];
+        if (arg == "--real-only") real_only = true;
+        else if (arg == "--shuffle") do_shuffle = true;
+        else if (arg == "--score-csv" && a + 1 < argc) { score_csv_out = argv[++a]; real_only = true; }
     }
 
     printf("=== TOROIDAL RESNET v4.0 (T^560 / 1120-dim: Multi-Lag {1,2,4,8,16} + 5 Smooth C-Divisors + L1 Gate) ===\n");
@@ -769,8 +827,22 @@ int main(int argc, char** argv) {
     }
 
     auto fake_a = gen_valid_secp_v4(z_list, 1001ULL ^ N, 0, enforce_low_s);
+    // Match high-s fraction of real_sigs so ResNet v4 NEVER triggers false positives on high-s datasets!
+    if (!self_test && high_s_cnt > 0 && !enforce_low_s) {
+        double high_ratio = (double)high_s_cnt / (double)std::max<size_t>(1, N);
+        std::mt19937_64 hrng(998877ULL ^ N);
+        for (size_t i = 0; i < fake_a.size(); ++i) {
+            bool want_high = ((double)(hrng() & 0xFFFFFFULL) / 16777216.0) < high_ratio;
+            bool is_high = ge256(fake_a[i].s, SECP_N_HALF);
+            if (want_high != is_high) {
+                fake_a[i].s = sub256_raw(SECP_N, fake_a[i].s);
+                compute_tu(fake_a[i]);
+            }
+        }
+    }
     std::vector<float> X_tr, y_tr, X_va, y_va;
-    int bs = (N >= 30000) ? 1024 : 512;
+    int bs = (N >= 30000) ? 1024 : ((N >= 6000) ? 512 : 128);
+    int scan_ep = (N >= 6000) ? 12 : 24;
 
     if (self_test || !real_only) {
         auto fake_b     = gen_valid_secp_v4(z_list, 2002ULL, 0, enforce_low_s);
@@ -802,7 +874,37 @@ int main(int argc, char** argv) {
                base_name, N, enforce_low_s ? "yes" : "no", do_shuffle ? "yes" : "no",
                100.0 * high_s_cnt / std::max<size_t>(1, N));
         build_v4_ds(real_sigs, fake_a, X_tr, y_tr, X_va, y_va);
-        { ToroidalResNetV3 net(FEAT_DIM, 256, 45); net.train_eval(X_tr, y_tr, X_va, y_va, 12, bs, 1.5e-3f, "V4-SCAN"); }
+        ToroidalResNetV3 net(FEAT_DIM, 256, 45);
+        double best_va = net.train_eval(X_tr, y_tr, X_va, y_va, scan_ep, bs, 1.5e-3f, "V4-SCAN");
+        size_t n_va_samples = y_va.size();
+        double z_va = (n_va_samples > 0) ? ((best_va - 50.0) / (50.0 / std::sqrt((double)n_va_samples))) : 0.0;
+        printf("V4_SUMMARY VAL=%.2f Z=%+.2f N=%zu\n", best_va, z_va, N);
+        if (!score_csv_out.empty() && N > MAX_LAG) {
+            size_t M_all = N - MAX_LAG;
+            std::vector<float> X_all(M_all * FEAT_DIM);
+            #pragma omp parallel for schedule(static)
+            for (size_t i = 0; i < M_all; ++i) {
+                extract_v4_features(real_sigs, i, &X_all[i * FEAT_DIM]);
+            }
+            auto probs = net.predict_probs(X_all, bs);
+            FILE* fo = fopen(score_csv_out.c_str(), "w");
+            if (fo) {
+                fprintf(fo, "r,s,z,score\n");
+                for (size_t i = 0; i < N; ++i) {
+                    float sc = (i < M_all) ? probs[i] : 0.5f;
+                    fprintf(fo, "0x%016llx%016llx%016llx%016llx,0x%016llx%016llx%016llx%016llx,0x%016llx%016llx%016llx%016llx,%.5f\n",
+                            (unsigned long long)real_sigs[i].r.w[3], (unsigned long long)real_sigs[i].r.w[2],
+                            (unsigned long long)real_sigs[i].r.w[1], (unsigned long long)real_sigs[i].r.w[0],
+                            (unsigned long long)real_sigs[i].s.w[3], (unsigned long long)real_sigs[i].s.w[2],
+                            (unsigned long long)real_sigs[i].s.w[1], (unsigned long long)real_sigs[i].s.w[0],
+                            (unsigned long long)real_sigs[i].z.w[3], (unsigned long long)real_sigs[i].z.w[2],
+                            (unsigned long long)real_sigs[i].z.w[1], (unsigned long long)real_sigs[i].z.w[0],
+                            sc);
+                }
+                fclose(fo);
+                printf("V4_SCORED_CSV %s (%zu rows)\n", score_csv_out.c_str(), N);
+            }
+        }
     }
     return 0;
 }
