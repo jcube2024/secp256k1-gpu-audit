@@ -277,6 +277,19 @@ def run_echelon1_fast(fpath: str, data: Dict) -> Optional[Tuple[int, str]]:
         if verify_key_on_file(d_rec, data, 4):
             return d_rec, f"E1_{mode_s}"
 
+    # 3.5. Ported Cantor-Zassenhaus Algebraic PRNG Suite (18 PRNGs) & Breitner-Heninger Fast LLL/HKZ (4..24 sigs)
+    try:
+        import secp256k1_advanced_hypotheses as sah
+
+        prng_hit = sah.check_secp_algebraic_prngs(data, verify_key_on_file)
+        if prng_hit is not None:
+            return prng_hit[0], f"E1_{prng_hit[1]}"
+        bh_hit = sah.check_breitner_heninger_fast_lll_secp(data, verify_key_on_file)
+        if bh_hit is not None:
+            return bh_hit[0], f"E1_{bh_hit[1]}"
+    except Exception:
+        pass
+
     # 4. H45 Diff-Pairs & H41 Near-C-Divisor
     fams = ca.build_smooth_families()
     h45 = ca.check_diff_divisible_pairs_h45(data["t_list"], data["u_list"], fams)
@@ -372,6 +385,7 @@ def main():
     ap.add_argument("--state", type=str, default="pipeline_state.json", help="Checkpoint file for resume")
     ap.add_argument("--hits", type=str, default="pipeline_hits.txt", help="Output file for all recovered keys")
     ap.add_argument("--report", type=str, default="pipeline_report.txt", help="Final summary report path")
+    ap.add_argument("--html", type=str, default="secp256k1_pipeline_report.html", help="Standalone offline HTML dashboard path")
     ap.add_argument("--thorough", action="store_true", help="Enable --lsb and --full-bits on Echelon 2 as well")
     ap.add_argument("--draws", type=int, default=15000, help="GPU RANSAC-LLL draws per C in Echelon 3 (default: 15000)")
     ap.add_argument("--no-resume", action="store_true", help="Ignore existing checkpoint and start fresh")
@@ -423,7 +437,7 @@ def main():
     file_cache: Dict[str, Dict] = {}
     for fp in files:
         d_obj = load_dedup_file(fp)
-        if d_obj["count"] >= 5:
+        if d_obj["count"] >= 4:
             file_cache[fp] = d_obj
     # Order by signature count ascending so fastest files unlock knowledge for bigger files first!
     ordered_files = sorted(file_cache.keys(), key=lambda fp: file_cache[fp]["count"])
@@ -661,6 +675,13 @@ def main():
         rf.write(report_text)
     print("\n" + report_text)
     print(f"Saved full report to: {os.path.abspath(args.report)}")
+    if args.html:
+        try:
+            import html_report
+            html_out = html_report.generate_html_report(args.html, state, file_cache, elapsed_s=dt_tot)
+            print(f"Saved interactive HTML dashboard to: {html_out}")
+        except Exception as exc:
+            print(f"[WARN] HTML dashboard generation skipped: {exc}")
 
 
 if __name__ == "__main__":

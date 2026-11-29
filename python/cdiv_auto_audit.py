@@ -97,6 +97,33 @@ def d_to_pubkey_hex(d: int) -> str:
     return f"{prefix}{x:064x}"
 
 
+def verify_secp_key(d_cand: int, data: Dict, min_check: int = 4) -> bool:
+    """Strict Zero-Knowledge ECDSA predicate: [k_i]G.x mod N == r_i on independent rows."""
+    if not (1 <= d_cand < N_ORDER):
+        return False
+    n = data["count"]
+    if n < 2:
+        return False
+    checks = min(min_check, n)
+    step = max(1, n // checks)
+    matched = 0
+    tested = 0
+    for i in range(0, n, step):
+        r_i = data["r_list"][i]
+        t_i = data["t_list"][i]
+        u_i = data["u_list"][i]
+        k_i = (u_i + t_i * d_cand) % N_ORDER
+        pt = ec_mul_g(k_i)
+        tested += 1
+        if pt is not None and (pt[0] % N_ORDER) == r_i:
+            matched += 1
+        else:
+            return False
+        if tested >= checks:
+            break
+    return tested >= 2 and matched == tested
+
+
 def cross_file_nonce_reuse_scan(files: List[str], out_log: str = "") -> List[Tuple[str, str]]:
     """
     Cross-Key Nonce Reuse Scanner across an entire --dir folder:
@@ -1186,7 +1213,8 @@ def iterative_xray_peel_bits(
 
 def _solve_shifted_msb_bkz(t_list, u_list, d_approx: int, B_bound: int, bkz_beta: int = 24, known_bits: int = 22):
     """
-    Symbiosis #1: Use top-`known_bits` d_approx from Iterative GPU 2^23 X-Ray to shrink unknown key
+    Symbiosis #1 + Albrecht-Heninger (2021) BDD-with-Predicate:
+    Use top-`known_bits` d_approx from Iterative GPU 2^23 X-Ray to shrink unknown key
     from 256 bits down to (256 - known_bits) bits -> solves 5.0-bit MSB leaks effortlessly!
     """
     m = len(t_list)
@@ -1206,6 +1234,18 @@ def _solve_shifted_msb_bkz(t_list, u_list, d_approx: int, B_bound: int, bkz_beta
     LLL.reduction(M)
     if bkz_beta >= 16:
         BKZ.reduction(M, BKZ.Param(block_size=bkz_beta, max_loops=2, float_type="ld"))
+    try:
+        from secp256k1_advanced_hypotheses import bdd_predicate_search_secp
+        min_in = int(m * 0.75)
+        hit = bdd_predicate_search_secp(
+            M, m, W_d, W_t, d_approx, {},
+            lambda d_c, _d, _m: zk_inlier_count(d_c, t_list, u_list, B_bound) >= min_in,
+            max_enum=256, enable_enum=(dim <= 28),
+        )
+        if hit is not None:
+            return hit
+    except Exception:
+        pass
     for row in M:
         w = int(row[m + 1])
         if abs(w) == W_t:
@@ -1435,8 +1475,8 @@ def run_audit(
     n = data["count"]
     dup_note = f", deduplicated {n_dups} exact duplicate rows" if n_dups > 0 else ""
     print(f"[1/3] Loaded {n} valid unique (r, s, z) signatures (skipped {data['skipped']} header/invalid{dup_note}).")
-    if n < 5:
-        print("ERROR: Too few signatures (need at least 5).")
+    if n < 4:
+        print("ERROR: Too few signatures (need at least 4).")
         return False
 
     # Step 1: Instant nonce reuse & H89 GLV-related nonce check
@@ -1473,6 +1513,33 @@ def run_audit(
         print(f"      info   : {lcg_info}")
         append_hit_log(out_log, csv_path, lcg_kind, det)
         return True
+
+    # Step 1.6: Ported Cantor-Zassenhaus Algebraic PRNG Suite (18 PRNGs) & Breitner-Heninger Fast LLL/HKZ (4..24 sigs)
+    try:
+        import secp256k1_advanced_hypotheses as sah
+
+        t0_adv = time.perf_counter()
+        prng_hit = sah.check_secp_algebraic_prngs(data, verify_secp_key)
+        if prng_hit is not None:
+            d_adv, adv_tag = prng_hit
+            pk = d_to_pubkey_hex(d_adv)
+            det = f"d_key  : 0x{d_adv:064x}\npubkey : {pk}\nMethod : {adv_tag}"
+            print(f"\n  >>> [HIT {adv_tag}] SOLVED in {time.perf_counter() - t0_adv:.3f}s!")
+            print(f"      d_key  : 0x{d_adv:064x}\n      pubkey : {pk}")
+            append_hit_log(out_log, csv_path, adv_tag, det)
+            return True
+
+        bh_hit = sah.check_breitner_heninger_fast_lll_secp(data, verify_secp_key)
+        if bh_hit is not None:
+            d_bh, bh_tag = bh_hit
+            pk = d_to_pubkey_hex(d_bh)
+            det = f"d_key  : 0x{d_bh:064x}\npubkey : {pk}\nMethod : {bh_tag}"
+            print(f"\n  >>> [HIT {bh_tag}] SOLVED in {time.perf_counter() - t0_adv:.3f}s!")
+            print(f"      d_key  : 0x{d_bh:064x}\n      pubkey : {pk}")
+            append_hit_log(out_log, csv_path, bh_tag, det)
+            return True
+    except Exception:
+        pass
 
     # Step 2: Check if CSV already has scores; if clean, run Toroidal circular scan
     has_scores = detect_existing_scores(csv_path)
@@ -1582,6 +1649,18 @@ def run_audit(
     except Exception:
         pass
 
+    # Step 2.65: Info-Theory / NIST / Dynamical RNG Audit (X70-X79, Y62, Y67; BIP-62 low-S aware)
+    try:
+        import secp256k1_advanced_hypotheses as sah
+        info_res = sah.check_secp_info_and_spectral_audit(data)
+        if info_res["anomaly"]:
+            flags_str = " | ".join(info_res["flags"])
+            print(f"[2.65] SECP256K1 INFO-THEORY ALERT: {flags_str}")
+            if suspects_log:
+                append_hit_log(suspects_log, csv_path, "SECP_INFO_THEORY_ANOMALY", flags_str)
+    except Exception:
+        pass
+
     # Step 2.75 (optional --deep-dual / --ultra-xray / --dead-zone / --insane-xray / --lsb / --full-bits):
     # Native C++ POSIX fork-pool BKZ + GPU 2^23 cuFFT X-Ray + HARPS CCF + DEEP_MF + CLEAN + Horne!
     if (deep_dual or ultra_xray or dead_zone or insane_xray or lsb_scan or full_bits) and n >= 60:
@@ -1620,6 +1699,39 @@ def run_audit(
             )
             print(f"  >>> [GREY-ZONE SUSPECT] Logged to {suspects_log}: {susp_det}")
             append_hit_log(suspects_log, csv_path, "GREY_ZONE_SUSPECT", susp_det)
+        # X63 Even/Odd Split-Half Spectral Cross-Coherence confirmation on grey-zone suspects
+        if br.get("suspect") and br["verdict"] == "CLEAN" and n >= 130:
+            try:
+                import secp256k1_advanced_hypotheses as sah
+                x63 = sah.check_x63_even_odd_coherence_secp(data["t_list"], data["u_list"], _run_gpu_xray_batch)
+                if x63["coherent"]:
+                    print(f"  >>> [X63 EVEN/ODD COHERENT] even={x63['even_snr']:.2f}, odd={x63['odd_snr']:.2f}, bin_diff={x63['bin_diff']:.1f} -> launching solver!")
+                    x63_res = auto_solve_msb_leak(data["t_list"], data["u_list"], d_approx=x63["d_approx"])
+                    if x63_res is not None and verify_secp_key(x63_res[0], data, 4):
+                        d_x63 = x63_res[0]
+                        det_x63 = f"d_key  : 0x{d_x63:064x}\npubkey : {d_to_pubkey_hex(d_x63)}\nMethod : X63_EVEN_ODD_COHERENCE"
+                        print(f"\n  >>> [HIT X63 EVEN/ODD COHERENCE] SOLVED!\n      d_key  : 0x{d_x63:064x}")
+                        append_hit_log(out_log, csv_path, "X63_EVEN_ODD_COHERENCE", det_x63)
+                        return True
+            except Exception:
+                pass
+        # N43/N44 Local RNG Burst & Changepoint Scanner on CLEAN files with >= 220 sigs
+        if br["verdict"] == "CLEAN" and n >= 220:
+            try:
+                import secp256k1_advanced_hypotheses as sah
+                burst = sah.scan_local_burst_and_changepoint_secp(data["t_list"], data["u_list"], _run_gpu_xray_batch)
+                if burst["burst_found"]:
+                    bw0, bw1 = burst["best_window"]
+                    print(f"  >>> [N43/N44 LOCAL BURST] window=[{bw0}:{bw1}] SNR={burst['best_snr']:.2f}, Haar={burst['max_haar_contrast']:.2f} -> launching solver!")
+                    b_res = auto_solve_msb_leak(data["t_list"][bw0:bw1], data["u_list"][bw0:bw1], d_approx=burst["d_approx"])
+                    if b_res is not None and verify_secp_key(b_res[0], data, 4):
+                        d_b = b_res[0]
+                        det_b = f"d_key  : 0x{d_b:064x}\npubkey : {d_to_pubkey_hex(d_b)}\nMethod : N43_LOCAL_BURST[{bw0}:{bw1}]"
+                        print(f"\n  >>> [HIT N43/N44 LOCAL BURST] SOLVED!\n      d_key  : 0x{d_b:064x}")
+                        append_hit_log(out_log, csv_path, f"N43_LOCAL_BURST_{bw0}_{bw1}", det_b)
+                        return True
+            except Exception:
+                pass
         if br["verdict"] == "CLEAN" and n >= 50000:
             w_bin = os.path.join(REPO_ROOT, "build", "streaming_wagner_500k_v4")
             print(f"  >>> [ECHELON-3 ADVISORY] Large dataset ({n} sigs) clean on fast X-Ray -> "
