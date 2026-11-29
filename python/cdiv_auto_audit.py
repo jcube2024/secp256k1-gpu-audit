@@ -663,16 +663,48 @@ def fast_gpu_dual_xray(
     }
 
 
-def _solve_shifted_msb_bkz(t_list, u_list, d_approx: int, B_bound: int, bkz_beta: int = 24):
+def iterative_xray_peel_bits(
+    t_list: List[int], u_list: List[int], d_init: int, n_extra_passes: int = 2, C_div: int = 1
+) -> Tuple[int, int]:
     """
-    Symbiosis #1: Use ~24-bit d_approx from GPU 2^23 X-Ray SUB_BIN to shrink unknown key
-    from 256 bits to 234 bits (|d'| < N/2^22) -> solves 5.0-bit MSB leaks effortlessly!
+    Iterative GPU 2^23 cuFFT X-Ray Bit-Peeling:
+    Starting from Pass-1 d_init (~22 top bits of d), peels +20 exact bits per pass
+    by shifting u'_i = (u_i + t_i * d_acc) mod N and scaling t'_i = t_i * 2^(-20*p) mod N!
+    Works for BOTH MSB leaks (C_div=1) AND small C-Divisors with UNKNOWN r_0 (C_div=64,192,1000)!
+    Returns (d_refined, total_known_bits).
+    """
+    invC = pow(C_div, -1, N_ORDER) if C_div > 1 else 1
+    inv2_20 = pow(1 << 20, -1, N_ORDER)
+    d_acc = d_init
+    known_bits = 20
+    scale_inv = inv2_20
+    for p in range(1, n_extra_passes + 1):
+        t_cur = [((t * invC) % N_ORDER * scale_inv) % N_ORDER for t in t_list]
+        u_cur = [(((u + t * d_acc) % N_ORDER) * invC) % N_ORDER for t, u in zip(t_list, u_list)]
+        h_snrs, sub_bin, _ = _run_gpu_xray_on_tu(t_cur, u_cur, n_subsets=32, max_h=1, bkz_beta=20 if C_div == 1 else 0)
+        snr = h_snrs.get(1, 0.0)
+        if snr < 5.0:
+            break
+        frac = sub_bin / float(1 << 23)
+        if frac > 0.5:
+            frac -= 1.0  # signed residual in (-0.5, +0.5)
+        d_step = int(round(frac * float(N_ORDER))) >> known_bits
+        d_acc = (d_acc + d_step) % N_ORDER
+        known_bits += 20
+        scale_inv = (scale_inv * inv2_20) % N_ORDER
+    return d_acc, known_bits
+
+
+def _solve_shifted_msb_bkz(t_list, u_list, d_approx: int, B_bound: int, bkz_beta: int = 24, known_bits: int = 22):
+    """
+    Symbiosis #1: Use top-`known_bits` d_approx from Iterative GPU 2^23 X-Ray to shrink unknown key
+    from 256 bits down to (256 - known_bits) bits -> solves 5.0-bit MSB leaks effortlessly!
     """
     m = len(t_list)
     dim = m + 2
     center = B_bound // 2
     S_e = max(16, int(N_ORDER // max(1, B_bound)))
-    W_d = 1 << 22
+    W_d = 1 << max(1, known_bits - 2)
     M = IntegerMatrix(dim, dim)
     for i in range(m):
         u_sh = (u_list[i] + t_list[i] * d_approx) % N_ORDER
@@ -743,22 +775,27 @@ def auto_solve_msb_leak(
 
 
 def auto_solve_small_cdiv(
-    t_list: List[int], u_list: List[int], d_approx: int = 0
+    t_list: List[int], u_list: List[int], d_approx: int = 0, hint_c: int = 64
 ) -> Optional[Tuple[int, int, int, int, int]]:
     """
-    Symbiosis #1 + #3: Closed-loop small C-Divisor (64..65536, UNKNOWN r_0, 0b MSB!)
-    solver using d_top20 shift from GPU X-Ray PEAK_BIN + BKZ-24 difference lattice!
-    Returns (d_key, C, r0, matched_inliers, m_checked) or None.
+    Symbiosis #1 + #3 + Iterative X-Ray Peeling:
+    Closed-loop small C-Divisor (64..65536, UNKNOWN r_0, 0b MSB!) solver.
+    First peels +40 extra top bits via Iterative GPU X-Ray (~60 known top bits of d!),
+    shrinking the remaining key from 256 -> ~196 bits so even C=64 solves cleanly in BKZ-24!
     """
     n = len(t_list)
     use_n = min(n, 90)
     sub_t, sub_u = t_list[:use_n], u_list[:use_n]
-    W_d = (1 << 19) if d_approx > 0 else 1
+    known_bits = 20 if d_approx > 0 else 0
+    if d_approx > 0 and n >= 100:
+        d_approx, known_bits = iterative_xray_peel_bits(t_list, u_list, d_approx, n_extra_passes=2, C_div=hint_c)
+    W_d = (1 << max(1, known_bits - 2)) if known_bits > 0 else 1
+    rem_bits = max(128.0, 256.0 - known_bits + 2.0)
     ta, ua = sub_t[0], sub_u[0]
 
     for C in (65536, 16384, 4096, 1024, 1000, 256, 192, 64):
         c_bits = math.log2(C)
-        m_diff = min(use_n - 1, max(16, int(math.ceil((236.0 if d_approx > 0 else 256.0) / c_bits)) + 10))
+        m_diff = min(use_n - 1, max(16, int(math.ceil(rem_bits / c_bits)) + 10))
         if m_diff < 12:
             continue
         invC = pow(C, -1, N_ORDER)
@@ -994,7 +1031,8 @@ def run_audit(
                     return True
             elif br["verdict"].startswith("MODULAR_"):
                 t0_sc = time.perf_counter()
-                sc_res = auto_solve_small_cdiv(data["t_list"], data["u_list"], d_approx=br["d_approx"])
+                hc = 192 if "192" in br["verdict"] else (1000 if "1000" in br["verdict"] else 64)
+                sc_res = auto_solve_small_cdiv(data["t_list"], data["u_list"], d_approx=br["d_approx"], hint_c=hc)
                 if sc_res is not None:
                     d_sc, c_sc, r0_sc, n_in, m_chk = sc_res
                     dt_sc = time.perf_counter() - t0_sc
