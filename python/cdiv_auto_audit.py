@@ -706,7 +706,7 @@ def _dual_lll_worker(args_tup):
 def _run_gpu_xray_batch(
     probes: List[Tuple],
     pool: Optional[ProcessPoolExecutor] = None,
-    horne_prefix: str = "",
+    horne_prefixes: Optional[List[str]] = None,
 ) -> Dict[str, Dict]:
     """
     Batched multi-probe GPU X-Ray:
@@ -811,8 +811,9 @@ def _run_gpu_xray_batch(
         return out
 
     gpu_cmd = [xray_bin, "--multi"]
-    if horne_prefix:
-        gpu_cmd += ["--horne-prefix", horne_prefix]
+    for hp in (horne_prefixes or []):
+        if hp:
+            gpu_cmd += ["--horne-prefix", hp]
     gpu_cmd += cmd_args
 
     try:
@@ -827,15 +828,17 @@ def _run_gpu_xray_batch(
         if ln.startswith("PROBE "):
             cur_tag = ln.split()[1]
         elif ln.startswith("HORNE_STACK "):
-            h_rec = {"windows": 0, "snr": 0.0, "sub_bin": 0.0}
+            h_rec = {"prefix": "", "windows": 0, "snr": 0.0, "sub_bin": 0.0}
             for tok in ln.split()[1:]:
-                if tok.startswith("WINDOWS="):
+                if tok.startswith("PREFIX="):
+                    h_rec["prefix"] = tok.split("=")[1]
+                elif tok.startswith("WINDOWS="):
                     h_rec["windows"] = int(tok.split("=")[1])
                 elif tok.startswith("SNR="):
                     h_rec["snr"] = float(tok.split("=")[1])
                 elif tok.startswith("SUB_BIN="):
                     h_rec["sub_bin"] = float(tok.split("=")[1])
-            out["_HORNE_STACK"] = h_rec
+            out[f"_HORNE_{h_rec['prefix']}"] = h_rec
         elif cur_tag and ln.startswith("HARM "):
             toks = ln.split()
             h_i = int(toks[1])
@@ -912,6 +915,7 @@ def fast_gpu_dual_xray(
     CCF_DEEP_THRESH = 5.15  # CCF_DEEP (h1+0.15*h2) clean floor ~3.5 -> >6σ
     CCF_EVEN_THRESH = 4.65  # CCF_EVEN (h2+0.5*h4) clean floor ~3.1 -> >6σ (bimodal)
     HORNE_THRESH = 3.90     # Horne 1986 4-window stack clean floor ~2.5 -> >6σ
+    BIT_STACK_THRESH = 2.65 # Full 16-shift 256-bit tomography stack clean floor ~1.85 -> >6σ
     n = len(t_list)
 
     if insane_xray:
@@ -934,10 +938,12 @@ def fast_gpu_dual_xray(
     dmf_snr, dmf_sub = prim["dmf_snr"], prim["dmf_sub"]
     clean_res_snr, clean_res_sub = prim["clean_res_snr"], prim["clean_res_sub"]
     horne_snr, horne_sub = 0.0, 0.0
+    bit_stack_snr, bit_stack_sub = 0.0, 0.0
 
     if not h_snrs:
         return {"verdict": "CLEAN", "snr_h1": 0.0, "hs_snr": 0.0, "ccf_deep_snr": 0.0, "ccf_even_snr": 0.0,
-                "dmf_snr": 0.0, "clean_res_snr": 0.0, "clean_d2_approx": 0, "horne_snr": 0.0, "suspect": False,
+                "dmf_snr": 0.0, "clean_res_snr": 0.0, "clean_d2_approx": 0, "horne_snr": 0.0,
+                "bit_stack_snr": 0.0, "suspect": False,
                 "best_h": (1, 0.0), "best_div": ("NONE", 0.0),
                 "n_pairs": n_pairs, "sub_bin": 0.0, "d_approx": 0, "win_slice": (0, n),
                 "ext_mode": None, "ext_snr": 0.0, "elapsed_s": time.perf_counter() - t0, "engine": "NONE"}
@@ -997,14 +1003,23 @@ def fast_gpu_dual_xray(
                 sec_probes.append((tag, [(t * inv_c) % N_ORDER for t in t_list], [(u * inv_c) % N_ORDER for u in u_list], lsb_subs, 1, lsb_beta))
                 tag_meta[tag] = ("CDIV", f"LSB_C={c_val}")
 
-        # Extended transforms: Mid-Bit shifts (3 default or all 15 across 256 bits with --full-bits), Drift, Diff2, GLV, k-z
+        # Extended transforms: Mid-Bit shifts (3 default or all 16 across 256 bits with --full-bits), Drift, Diff2, GLV, k-z
         if n >= 80:
-            shifts = tuple(range(16, 256, 16)) if full_bits else (32, 64, 96)
-            for sh in shifts:
-                mul_s = 1 << sh
-                tag = f"MIDBIT_SHIFT{sh}"
-                sec_probes.append((tag, [(t * mul_s) % N_ORDER for t in t_list], [(u * mul_s) % N_ORDER for u in u_list], 12, 1, 0))
-                tag_meta[tag] = ("EXT", tag)
+            if full_bits:
+                # All 16 shifts 0,16,...,240 with BKZ-20 for full 256-bit coherent-bin tomography!
+                for sh in range(0, 256, 16):
+                    mul_s = 1 << sh
+                    tag = f"MIDBIT_SHIFT{sh}"
+                    t_sh = t_list if sh == 0 else [(t * mul_s) % N_ORDER for t in t_list]
+                    u_sh = u_list if sh == 0 else [(u * mul_s) % N_ORDER for u in u_list]
+                    sec_probes.append((tag, t_sh, u_sh, 24, 1, 20))
+                    tag_meta[tag] = ("EXT", tag)
+            else:
+                for sh in (32, 64, 96):
+                    mul_s = 1 << sh
+                    tag = f"MIDBIT_SHIFT{sh}"
+                    sec_probes.append((tag, [(t * mul_s) % N_ORDER for t in t_list], [(u * mul_s) % N_ORDER for u in u_list], 12, 1, 0))
+                    tag_meta[tag] = ("EXT", tag)
             sec_probes.append(("DRIFT_LAG1", [(t_list[i + 1] - t_list[i]) % N_ORDER for i in range(n - 1)],
                                [(u_list[i + 1] - u_list[i]) % N_ORDER for i in range(n - 1)], 12, 1, 0))
             tag_meta["DRIFT_LAG1"] = ("EXT", "DRIFT_LAG1")
@@ -1019,12 +1034,20 @@ def fast_gpu_dual_xray(
                 sec_probes.append(("Z_CORR_MINUS", t_list, [(u - z) % N_ORDER for u, z in zip(u_list, z_list)], 12, 1, 0))
                 tag_meta["Z_CORR_MINUS"] = ("EXT", "Z_CORR_MINUS")
 
-        sec_res = _run_gpu_xray_batch(sec_probes, horne_prefix=("WIN_MSB_" if n > 250 else ""))
-        if "_HORNE_STACK" in sec_res:
-            horne_snr = sec_res["_HORNE_STACK"]["snr"]
-            horne_sub = sec_res["_HORNE_STACK"]["sub_bin"]
+        h_prefs = []
+        if n > 250:
+            h_prefs.append("WIN_MSB_")
+        if full_bits and n >= 80:
+            h_prefs.append("MIDBIT_SHIFT")
+        sec_res = _run_gpu_xray_batch(sec_probes, horne_prefixes=h_prefs)
+        if "_HORNE_WIN_MSB_" in sec_res:
+            horne_snr = sec_res["_HORNE_WIN_MSB_"]["snr"]
+            horne_sub = sec_res["_HORNE_WIN_MSB_"]["sub_bin"]
+        if "_HORNE_MIDBIT_SHIFT" in sec_res:
+            bit_stack_snr = sec_res["_HORNE_MIDBIT_SHIFT"]["snr"]
+            bit_stack_sub = sec_res["_HORNE_MIDBIT_SHIFT"]["sub_bin"]
         for tag, r in sec_res.items():
-            if tag == "_HORNE_STACK":
+            if tag.startswith("_HORNE_"):
                 continue
             kind, info = tag_meta[tag]
             s1 = r["h_snrs"].get(1, 0.0)
@@ -1072,11 +1095,17 @@ def fast_gpu_dual_xray(
             eff_bin = hs_sub
         elif horne_snr >= HORNE_THRESH and snr_h1 < THRESH:
             eff_bin = horne_sub
+    elif bit_stack_snr >= BIT_STACK_THRESH:
+        verdict = "DISTRIBUTED_256B_LEAK"
+        engine = "Full-256b Coherent-Bin Tomography Stack (d_top24 recovered)"
+        eff_bin = bit_stack_sub
     else:
         verdict = "CLEAN"
         engine = "NONE"
 
-    suspect = (verdict == "CLEAN") and (hs_snr >= 3.4 or snr_h1 >= 4.2 or dmf_snr >= 4.2 or ccf_deep_snr >= 4.2)
+    suspect = (verdict == "CLEAN") and (
+        hs_snr >= 3.4 or snr_h1 >= 4.2 or dmf_snr >= 4.2 or ccf_deep_snr >= 4.2 or bit_stack_snr >= 2.25
+    )
     d_approx = int(round((eff_bin / float(1 << 23)) * float(N_ORDER))) % N_ORDER
     clean_d2_approx = int(round((clean_res_sub / float(1 << 23)) * float(N_ORDER))) % N_ORDER if clean_res_snr >= THRESH else 0
 
@@ -1090,6 +1119,7 @@ def fast_gpu_dual_xray(
         "clean_res_snr": clean_res_snr,
         "clean_d2_approx": clean_d2_approx,
         "horne_snr": horne_snr,
+        "bit_stack_snr": bit_stack_snr,
         "suspect": suspect,
         "best_h": (best_h, best_snr),
         "best_div": (best_div_name, best_div_snr),
@@ -1534,9 +1564,10 @@ def run_audit(
         dmf_info = f", dmf={br['dmf_snr']:.2f}" if br.get("dmf_snr", 0.0) > 0.0 else ""
         ccf_info = f", ccf_d={br.get('ccf_deep_snr', 0.0):.2f}, ccf_e={br.get('ccf_even_snr', 0.0):.2f}" if br.get("ccf_deep_snr", 0.0) > 0.0 else ""
         horne_info = f", horne={br['horne_snr']:.2f}" if br.get("horne_snr", 0.0) > 0.0 else ""
+        bstack_info = f", bit256={br['bit_stack_snr']:.2f}" if br.get("bit_stack_snr", 0.0) > 0.0 else ""
         clean_info = f", clean2={br['clean_res_snr']:.2f}" if br.get("clean_res_snr", 0.0) > 0.0 else ""
         print(f"[2.75] GPU Dual-Lattice X-Ray ({br['elapsed_s']:.2f}s, {br['n_pairs']} pairs): "
-              f"verdict={br['verdict']} | h1={br['snr_h1']:.2f}, hs={br['hs_snr']:.2f}{dmf_info}{ccf_info}{horne_info}{clean_info}, "
+              f"verdict={br['verdict']} | h1={br['snr_h1']:.2f}, hs={br['hs_snr']:.2f}{dmf_info}{ccf_info}{horne_info}{bstack_info}{clean_info}, "
               f"best_h=h{bh_k}({bh_snr:.2f}), best_C={bd_name}({bd_snr:.2f}){ext_info}")
         if br.get("clean_res_snr", 0.0) >= 5.4:
             print(f"  >>> [HOGBOM CLEAN 2ND-SIGNAL ALERT] Residual peak SNR={br['clean_res_snr']:.2f} "

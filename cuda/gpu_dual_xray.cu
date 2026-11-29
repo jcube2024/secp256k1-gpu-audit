@@ -263,12 +263,12 @@ int main(int argc, char **argv) {
     }
 
     std::vector<ProbeJob> jobs;
-    std::string horne_prefix;
+    std::vector<std::string> horne_prefixes;
     bool multi_mode = (strcmp(argv[1], "--multi") == 0);
     if (multi_mode) {
         for (int a = 2; a < argc; a++) {
             if (strcmp(argv[a], "--horne-prefix") == 0 && a + 1 < argc) {
-                horne_prefix = argv[++a];
+                horne_prefixes.push_back(argv[++a]);
                 continue;
             }
             std::string s = argv[a];
@@ -300,8 +300,8 @@ int main(int argc, char **argv) {
     double *d_bsum2 = nullptr;
     float *d_p[4] = {nullptr, nullptr, nullptr, nullptr};
     float *d_esum = nullptr;
-    float *d_horne = nullptr;
-    int horne_count = 0;
+    std::vector<float*> d_hornes(horne_prefixes.size(), nullptr);
+    std::vector<int> horne_counts(horne_prefixes.size(), 0);
 
     bool any_harm_sum = false;
     bool any_h4 = false;
@@ -319,9 +319,9 @@ int main(int argc, char **argv) {
         for (int k = 0; k < np; k++) cudaMalloc(&d_p[k], (size_t)FFT_SIZE * sizeof(float));
         cudaMalloc(&d_esum, (size_t)FFT_SIZE * sizeof(float));
     }
-    if (!horne_prefix.empty()) {
-        cudaMalloc(&d_horne, (size_t)FFT_SIZE * sizeof(float));
-        cudaMemset(d_horne, 0, (size_t)FFT_SIZE * sizeof(float));
+    for (size_t hi = 0; hi < horne_prefixes.size(); hi++) {
+        cudaMalloc(&d_hornes[hi], (size_t)FFT_SIZE * sizeof(float));
+        cudaMemset(d_hornes[hi], 0, (size_t)FFT_SIZE * sizeof(float));
     }
 
     cufftHandle plan;
@@ -394,13 +394,16 @@ int main(int argc, char **argv) {
                 float inv_mp = (float)((double)FFT_SIZE / (gsum2 + 1e-12));
                 store_norm_power_kernel<<<(FFT_SIZE + 255) / 256, 256>>>(d_buf, FFT_SIZE, inv_mp, d_p[h - 1]);
             }
-            // Horne 1986 2D window stacking (inverse-variance weighting across matching window tags)
-            if (h == 1 && !horne_prefix.empty() && job.tag.rfind(horne_prefix, 0) == 0 && n_pairs >= 64) {
-                // Cosmic-ray guard: downweight anomalously noisy windows, weight by 1/mean_p normalized
-                float alpha = (snr < 25.0) ? 1.0f : 0.25f;
-                float alpha_inv_mp = alpha * (float)((double)FFT_SIZE / (gsum2 + 1e-12));
-                horne_accum_kernel<<<(FFT_SIZE + 255) / 256, 256>>>(d_buf, FFT_SIZE, alpha_inv_mp, d_horne);
-                horne_count++;
+            // Horne 1986 2D window / full-256b shift stacking (inverse-variance weighting)
+            if (h == 1 && n_pairs >= 64) {
+                for (size_t hi = 0; hi < horne_prefixes.size(); hi++) {
+                    if (job.tag.rfind(horne_prefixes[hi], 0) == 0) {
+                        float alpha = (snr < 25.0) ? 1.0f : 0.25f;
+                        float alpha_inv_mp = alpha * (float)((double)FFT_SIZE / (gsum2 + 1e-12));
+                        horne_accum_kernel<<<(FFT_SIZE + 255) / 256, 256>>>(d_buf, FFT_SIZE, alpha_inv_mp, d_hornes[hi]);
+                        horne_counts[hi]++;
+                    }
+                }
             }
 
             cufftComplex c_m1, c_0, c_p1;
@@ -554,9 +557,10 @@ int main(int argc, char **argv) {
         printf("BEST_H %d SNR=%.3f PEAK_BIN=%d PAIRS=%d TIME_MS=%.1f\n", best_h, best_snr, best_bin, n_pairs, ms);
     }
 
-    // Emit Horne 1986 2D Window Stack summary if >= 2 windows were accumulated
-    if (d_horne && horne_count >= 2) {
-        horne_stats_kernel<<<STATS_BLOCKS, 256>>>(d_horne, FFT_SIZE, d_bmax, d_bidx, d_bsum2);
+    // Emit Horne 1986 Stack summaries for every active prefix with >= 2 accumulated probes
+    for (size_t hi = 0; hi < horne_prefixes.size(); hi++) {
+        if (!d_hornes[hi] || horne_counts[hi] < 2) continue;
+        horne_stats_kernel<<<STATS_BLOCKS, 256>>>(d_hornes[hi], FFT_SIZE, d_bmax, d_bidx, d_bsum2);
         cudaMemcpy(h_bmax.data(), d_bmax, STATS_BLOCKS * sizeof(float), cudaMemcpyDeviceToHost);
         cudaMemcpy(h_bidx.data(), d_bidx, STATS_BLOCKS * sizeof(int), cudaMemcpyDeviceToHost);
         cudaMemcpy(h_bsum2.data(), d_bsum2, STATS_BLOCKS * sizeof(double), cudaMemcpyDeviceToHost);
@@ -568,9 +572,9 @@ int main(int argc, char **argv) {
         double hmean = hsum / (double)FFT_SIZE + 1e-12;
         double hsnr = sqrt((double)hmax / hmean);
         float e_m1 = 0.0f, e_0 = 0.0f, e_p1 = 0.0f;
-        cudaMemcpy(&e_m1, d_horne + ((hidx - 1) & FFT_MASK), sizeof(float), cudaMemcpyDeviceToHost);
-        cudaMemcpy(&e_0,  d_horne + hidx,                    sizeof(float), cudaMemcpyDeviceToHost);
-        cudaMemcpy(&e_p1, d_horne + ((hidx + 1) & FFT_MASK), sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(&e_m1, d_hornes[hi] + ((hidx - 1) & FFT_MASK), sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(&e_0,  d_hornes[hi] + hidx,                    sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(&e_p1, d_hornes[hi] + ((hidx + 1) & FFT_MASK), sizeof(float), cudaMemcpyDeviceToHost);
         double d_h = (double)e_m1 - 2.0 * (double)e_0 + (double)e_p1;
         double dlt = (fabs(d_h) > 1e-12) ? (0.5 * ((double)e_m1 - (double)e_p1) / d_h) : 0.0;
         if (dlt > 0.5) dlt = 0.5;
@@ -579,7 +583,7 @@ int main(int argc, char **argv) {
         if (hsub < 0.0) hsub += (double)FFT_SIZE;
         if (hsub >= (double)FFT_SIZE) hsub -= (double)FFT_SIZE;
         printf("HORNE_STACK PREFIX=%s WINDOWS=%d SNR=%.3f PEAK_BIN=%d SUB_BIN=%.4f\n",
-               horne_prefix.c_str(), horne_count, hsnr, hidx, hsub);
+               horne_prefixes[hi].c_str(), horne_counts[hi], hsnr, hidx, hsub);
     }
 
     cufftDestroy(plan);
@@ -591,6 +595,6 @@ int main(int argc, char **argv) {
         for (int k = 0; k < np; k++) if (d_p[k]) cudaFree(d_p[k]);
         cudaFree(d_esum);
     }
-    if (d_horne) cudaFree(d_horne);
+    for (float *dh : d_hornes) if (dh) cudaFree(dh);
     return 0;
 }
