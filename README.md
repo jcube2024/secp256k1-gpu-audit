@@ -55,7 +55,7 @@ Public ECDSA Signatures (t_i, u_i)  [Strictly Zero-Knowledge]
 
 ### Repository Structure
 - `audit_cli.py` & `python/` — Unified `(r, s, z)` CLI auditor, synthetic ZK generator, Smooth `C-Divisor` catalog, Blind Multi-Divisor Router, GSO Controller, `IRLS-Huber`, and `G6K` exporters.
-- `cuda/` — All **14 standalone CUDA engines** (`make -j4 all` builds into `build/`).
+- `cuda/` — All **17 standalone CUDA engines** (`make -j4 all` builds into `build/`), including `toroidal_resnet_v4`, `cdiv_ransac_lll_gpu`, and `gpu_dual_xray`.
 - `s4_solver/` — Semaev $S_3, S_4$ X-only Vieta + $H_C$-stream $O(W^{1/3})$ interval solver.
 - `c_divisor_toolkit/` — Smooth `C-Divisor` + GLV + Batch-$S_3$ CUDA/C++ toolkit & tests.
 - `third_party/G6K-GPU-Tensor/` — Our CUDA 12 / Python 3.12 / RTX 3050 patched `G6K-GPU-Tensor` (see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)).
@@ -82,6 +82,13 @@ python3 audit_cli.py catalog
 
 # 6. Run a full 256-bit GPU benchmark (e.g., C-Divisor + v4 FP16 cuFFT)
 python3 audit_cli.py bench cdivisor_v4_fp16_cufft
+
+# 7. Full Automated Cascade Auditor (single CSV or entire folder --dir):
+#    Checks Cross-Key & Nonce Reuse, H89 GLV, LCG/Linear Step, Toroidal ResNet v4.0,
+#    H45 Diff-Pairs, H41 Near-C-Divisor, Iterative 2^23 GPU Dual-Lattice X-Ray
+#    (5b MSB, Bimodal h=2, Small C=64..2^19, Mid-Bit 32/64/96, Drift, Diff2, GLV, Z-corr),
+#    and GPU Batched Weighted/Sliding RANSAC-LLL (23 C-Divisors up to 2^128)!
+python3 python/cdiv_auto_audit.py --dir /path/to/folder --use-resnet-v4 --deep-dual --draws 15000 --out hits.txt
 ```
 
 ---

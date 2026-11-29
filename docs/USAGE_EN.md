@@ -82,8 +82,21 @@ python3 audit_cli.py bench ladderleak_2pct_v4
 python3 audit_cli.py bench huber_sieve_gpu
 python3 audit_cli.py bench wagner_gpu_cub_radix
 
-# Toroidal ResNet v3.1 neural anomaly scanner on any (r, s, z) CSV
-./build/toroidal_resnet_v3 examples/sample_rsz.csv 100000
+# Toroidal ResNet v4.0 (T^560 / 1120-dim, --score-csv neural exporter)
+./build/toroidal_resnet_v4 --self-test 24000
+./build/toroidal_resnet_v4 examples/sample_rsz.csv 100000 --real-only --score-csv scored.csv
+
+# GPU Batched Weighted / Sliding-Window RANSAC-LLL (2,600+ LLL/s, C >= 2^20, unknown r0)
+./build/cdiv_ransac_lll_gpu --self-test 50000
+./build/cdiv_ransac_lll_gpu data.csv --C 0x100000 --window 17 --stride 1 --draws 50000
+
+# Full Automated Cascade Auditor (single CSV or --dir folder + Iterative 2^23 GPU X-Ray + ResNet v4.0)
+# Covers: Cross-Key & Nonce Reuse, H89 GLV, LCG/Linear Step, Toroidal ResNet v4.0 / Rayleigh,
+# H45 Diff-Pairs, H41 Near-C-Divisor (±16b), Iterative 2^23 GPU X-Ray (5b MSB, Bimodal h=2,
+# Small C=64..2^19, Mid-Bit 32/64/96, Drift, H78 Diff2, GLV, k-z), and 23 GPU C-Divisors:
+python3 python/cdiv_auto_audit.py --self-test
+python3 python/cdiv_auto_audit.py data.csv --use-resnet-v4 --deep-dual --draws 15000 --out hits.txt
+python3 python/cdiv_auto_audit.py --dir /path/to/folder --use-resnet-v4 --deep-dual --draws 15000 --out hits.txt
 
 # Standalone v4 FP16 cuFFT (71.1x) & 44-bit GPU BSGS (0.83s) benchmarks
 ./build/bench_csr_v4_fp16_multibatch

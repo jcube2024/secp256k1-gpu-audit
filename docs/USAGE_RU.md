@@ -134,23 +134,21 @@ python3 audit_cli.py bench cdivisor_v4_fp16_cufft
 python3 audit_cli.py bench huber_sieve_gpu
 python3 audit_cli.py bench wagner_gpu_cub_radix
 
-# Нейросетевой детектор аномалий Toroidal ResNet v3.1 на вашем (r, s, z) CSV
-./build/toroidal_resnet_v3 examples/sample_rsz.csv 100000
+# Нейросетевой детектор аномалий Toroidal ResNet v4.0 (T^560 / 1120-dim, --score-csv)
+./build/toroidal_resnet_v4 --self-test 24000
+./build/toroidal_resnet_v4 examples/sample_rsz.csv 100000 --real-only --score-csv scored.csv
 
-# Автономный бенчмарк ускорения v4 FP16 cuFFT (71.1x) и 44-битный GPU BSGS (0.83 с)
-./build/bench_csr_v4_fp16_multibatch
-./build/gpu_bsgs_44bit
+# GPU Batched Weighted / Sliding-Window RANSAC-LLL (2 600+ LLL/с, C >= 2^20, неизвестный r0)
+./build/cdiv_ransac_lll_gpu --self-test 50000
+./build/cdiv_ransac_lll_gpu data.csv --C 0x100000 --window 17 --stride 1 --draws 50000
 
-# Гибрид G6K Dual-Sieve -> 4 TB CSR cuFFT (132 подписи, 4b / 3.5b + предикат / бимодальная утечка)
-python3 python/g6k_nonconvex_bimodal.py && ./build/g6k_batched_cufft_solver g6k_bimodal_dump.bin
-python3 python/g6k_hybrid_35bit_predicate_export.py && ./build/g6k_hybrid_predicate_solver g6k_35bit_pred_dump.bin
-
-# Полиномы Семаева S_3, S_4 (X-only Виет, O(W^{1/3}) интервальный солвер) и C-Divisor/GLV Toolkit
-python3 s4_solver/bench_s4.py
-python3 c_divisor_toolkit/run_all_tests.py
-
-# Нейросетевой детектор аномалий Toroidal ResNet v3.1 на вашем (r, s, z) CSV
-./build/toroidal_resnet_v3 examples/sample_rsz.csv 100000
+# Полный автоматический каскадный аудитор (один файл или папка --dir + GPU X-Ray + ResNet v4.0)
+# Проверяет: Cross-Key & Nonce Reuse, H89 GLV, LCG/Linear Step, Toroidal ResNet v4.0 / Rayleigh,
+# H45 разностные пары, H41 Near-C-Divisor (±16b), итеративный 2^23 GPU X-Ray (5b MSB, Bimodal h=2,
+# малые C=64..2^19, Mid-Bit 32/64/96, Drift, H78 Diff2, GLV, k-z) и 23 делителя C на GPU:
+python3 python/cdiv_auto_audit.py --self-test
+python3 python/cdiv_auto_audit.py data.csv --use-resnet-v4 --deep-dual --draws 15000 --out hits.txt
+python3 python/cdiv_auto_audit.py --dir /path/to/folder --use-resnet-v4 --deep-dual --draws 15000 --out hits.txt
 
 # Автономный бенчмарк ускорения v4 FP16 cuFFT (71.1x) и 44-битный GPU BSGS (0.83 с)
 ./build/bench_csr_v4_fp16_multibatch
