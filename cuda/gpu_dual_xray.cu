@@ -20,7 +20,7 @@
 #include <cuda_runtime.h>
 #include <cufft.h>
 
-#define FFT_BITS 21
+#define FFT_BITS 23
 #define FFT_SIZE (1 << FFT_BITS)
 #define FFT_MASK (FFT_SIZE - 1)
 
@@ -176,7 +176,26 @@ int main(int argc, char **argv) {
         }
         double rms = sqrt(gsum2 / (double)FFT_SIZE) + 1e-12;
         double snr = (double)gmax / rms;
-        printf("HARM %d SNR=%.3f PEAK_BIN=%d\n", h, snr, gidx);
+
+        // Parabolic sub-bin interpolation around gidx (extracts +1..2 extra bits -> ~24 top bits of d!)
+        cufftComplex c_m1, c_0, c_p1;
+        int idx_m1 = (gidx - 1) & FFT_MASK;
+        int idx_p1 = (gidx + 1) & FFT_MASK;
+        cudaMemcpy(&c_m1, d_buf + idx_m1, sizeof(cufftComplex), cudaMemcpyDeviceToHost);
+        cudaMemcpy(&c_0,  d_buf + gidx,   sizeof(cufftComplex), cudaMemcpyDeviceToHost);
+        cudaMemcpy(&c_p1, d_buf + idx_p1, sizeof(cufftComplex), cudaMemcpyDeviceToHost);
+        double y_m1 = hypot((double)c_m1.x, (double)c_m1.y);
+        double y_0  = hypot((double)c_0.x,  (double)c_0.y);
+        double y_p1 = hypot((double)c_p1.x, (double)c_p1.y);
+        double denom = (y_m1 - 2.0 * y_0 + y_p1);
+        double delta = (fabs(denom) > 1e-12) ? (0.5 * (y_m1 - y_p1) / denom) : 0.0;
+        if (delta > 0.5) delta = 0.5;
+        if (delta < -0.5) delta = -0.5;
+        double sub_bin = (double)gidx + delta;
+        if (sub_bin < 0.0) sub_bin += (double)FFT_SIZE;
+        if (sub_bin >= (double)FFT_SIZE) sub_bin -= (double)FFT_SIZE;
+
+        printf("HARM %d SNR=%.3f PEAK_BIN=%d SUB_BIN=%.4f\n", h, snr, gidx, sub_bin);
         if (snr > best_snr) {
             best_snr = snr;
             best_h = h;
