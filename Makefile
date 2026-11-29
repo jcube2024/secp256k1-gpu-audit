@@ -20,7 +20,8 @@ TARGETS := \
 	$(BUILD_DIR)/bench_csr_v4_fp16_multibatch \
 	$(BUILD_DIR)/gpu_bsgs_44bit \
 	$(BUILD_DIR)/cdiv_ransac_lll_gpu \
-	$(BUILD_DIR)/gpu_dual_xray
+	$(BUILD_DIR)/gpu_dual_xray \
+	$(BUILD_DIR)/fast_dual_gen
 
 .PHONY: all clean test
 
@@ -79,6 +80,9 @@ $(BUILD_DIR)/cdiv_ransac_lll_gpu: cuda/cdiv_ransac_lll_gpu.cu
 
 $(BUILD_DIR)/gpu_dual_xray: cuda/gpu_dual_xray.cu
 	$(NVCC) -O3 -arch=$(ARCH) $< -o $@ -lcufft
+
+$(BUILD_DIR)/fast_dual_gen: cpp/fast_dual_gen.cpp
+	g++ -O3 -std=c++17 -march=native $< -o $@ -lfplll -lgmpxx -lgmp -lmpfr
 
 test:
 	python3 audit_cli.py catalog

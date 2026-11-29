@@ -30,13 +30,14 @@ struct DualPair {
     int64_t T;
     double phi;
     float weight;
-    float pad;
+    float a_sq;
 };
 
 __global__ void scatter_phasors_kernel(
     const DualPair * __restrict__ pairs,
     int n_pairs,
     int h,
+    float c_override,
     cufftComplex * __restrict__ buf
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -44,7 +45,9 @@ __global__ void scatter_phasors_kernel(
     int64_t t_h = pairs[i].T * (int64_t)h;
     int bin = (int)(t_h & (int64_t)FFT_MASK);
     double ang = 6.283185307179586476925286766559 * (pairs[i].phi * (double)h);
-    float w = pairs[i].weight;
+    float w = (c_override > 0.0f && pairs[i].a_sq > 0.0f)
+              ? expf(-c_override * pairs[i].a_sq)
+              : pairs[i].weight;
     float c = (float)cos(ang) * w;
     float s = (float)sin(ang) * w;
     atomicAdd(&buf[bin].x, c);
@@ -269,7 +272,7 @@ int main(int argc, char **argv) {
         for (int h = 1; h <= max_h; h++) {
             cudaMemset(d_buf, 0, (size_t)FFT_SIZE * sizeof(cufftComplex));
             int grid = (n_pairs + 255) / 256;
-            scatter_phasors_kernel<<<grid, 256>>>(d_pairs, n_pairs, h, d_buf);
+            scatter_phasors_kernel<<<grid, 256>>>(d_pairs, n_pairs, h, 0.0f, d_buf);
             cufftExecC2C(plan, d_buf, d_buf, CUFFT_INVERSE);
             spec_stats_kernel<<<STATS_BLOCKS, 256>>>(d_buf, FFT_SIZE, d_bmax, d_bidx, d_bsum2);
 
@@ -343,6 +346,40 @@ int main(int argc, char **argv) {
             if (hs_sub < 0.0) hs_sub += (double)FFT_SIZE;
             if (hs_sub >= (double)FFT_SIZE) hs_sub -= (double)FFT_SIZE;
             printf("HARM_SUM SNR=%.3f PEAK_BIN=%d SUB_BIN=%.4f\n", hs_snr, eidx, hs_sub);
+        }
+
+        // Adaptive Neyman-Pearson Deep Matched-Filter (c = pi^2 / (6 * 4^4) = 0.00642 for 4-bit leaks)
+        if (max_h >= 3 && h_pairs[0].a_sq > 0.0f) {
+            cudaMemset(d_buf, 0, (size_t)FFT_SIZE * sizeof(cufftComplex));
+            int grid = (n_pairs + 255) / 256;
+            scatter_phasors_kernel<<<grid, 256>>>(d_pairs, n_pairs, 1, 0.00642f, d_buf);
+            cufftExecC2C(plan, d_buf, d_buf, CUFFT_INVERSE);
+            spec_stats_kernel<<<STATS_BLOCKS, 256>>>(d_buf, FFT_SIZE, d_bmax, d_bidx, d_bsum2);
+            cudaMemcpy(h_bmax.data(), d_bmax, STATS_BLOCKS * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(h_bidx.data(), d_bidx, STATS_BLOCKS * sizeof(int), cudaMemcpyDeviceToHost);
+            cudaMemcpy(h_bsum2.data(), d_bsum2, STATS_BLOCKS * sizeof(double), cudaMemcpyDeviceToHost);
+            float dmax = 0.0f; int didx = 0; double dsum2 = 0.0;
+            for (int b = 0; b < STATS_BLOCKS; b++) {
+                dsum2 += h_bsum2[b];
+                if (h_bmax[b] > dmax) { dmax = h_bmax[b]; didx = h_bidx[b]; }
+            }
+            double drms = sqrt(dsum2 / (double)FFT_SIZE) + 1e-12;
+            double dsnr = (double)dmax / drms;
+            cufftComplex c_m1, c_0, c_p1;
+            cudaMemcpy(&c_m1, d_buf + ((didx - 1) & FFT_MASK), sizeof(cufftComplex), cudaMemcpyDeviceToHost);
+            cudaMemcpy(&c_0,  d_buf + didx,                    sizeof(cufftComplex), cudaMemcpyDeviceToHost);
+            cudaMemcpy(&c_p1, d_buf + ((didx + 1) & FFT_MASK), sizeof(cufftComplex), cudaMemcpyDeviceToHost);
+            double y_m1 = hypot((double)c_m1.x, (double)c_m1.y);
+            double y_0  = hypot((double)c_0.x,  (double)c_0.y);
+            double y_p1 = hypot((double)c_p1.x, (double)c_p1.y);
+            double denom = (y_m1 - 2.0 * y_0 + y_p1);
+            double delta = (fabs(denom) > 1e-12) ? (0.5 * (y_m1 - y_p1) / denom) : 0.0;
+            if (delta > 0.5) delta = 0.5;
+            if (delta < -0.5) delta = -0.5;
+            double dsub = (double)didx + delta;
+            if (dsub < 0.0) dsub += (double)FFT_SIZE;
+            if (dsub >= (double)FFT_SIZE) dsub -= (double)FFT_SIZE;
+            printf("DEEP_MF SNR=%.3f PEAK_BIN=%d SUB_BIN=%.4f\n", dsnr, didx, dsub);
         }
 
         auto t1 = std::chrono::high_resolution_clock::now();

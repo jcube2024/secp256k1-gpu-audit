@@ -56,6 +56,7 @@ Public ECDSA Signatures (t_i, u_i)  [Strictly Zero-Knowledge]
 ### Repository Structure
 - `audit_cli.py` & `python/` — Unified `(r, s, z)` CLI auditor, synthetic ZK generator, Smooth `C-Divisor` catalog, Blind Multi-Divisor Router, GSO Controller, `IRLS-Huber`, and `G6K` exporters.
 - `cuda/` — All **17 standalone CUDA engines** (`make -j4 all` builds into `build/`), including `toroidal_resnet_v4`, `cdiv_ransac_lll_gpu`, and `gpu_dual_xray`.
+- `cpp/` — Native C++17 `libfplll` POSIX fork-pool dual-pair generator (`fast_dual_gen.cpp`) with GNR pruning strategies.
 - `s4_solver/` — Semaev $S_3, S_4$ X-only Vieta + $H_C$-stream $O(W^{1/3})$ interval solver.
 - `c_divisor_toolkit/` — Smooth `C-Divisor` + GLV + Batch-$S_3$ CUDA/C++ toolkit & tests.
 - `third_party/G6K-GPU-Tensor/` — Our CUDA 12 / Python 3.12 / RTX 3050 patched `G6K-GPU-Tensor` (see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)).

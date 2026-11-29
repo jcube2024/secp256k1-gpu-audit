@@ -16,7 +16,7 @@
 ```bash
 # Системные библиотеки (Ubuntu/Debian)
 sudo apt update
-sudo apt install -y build-essential libsecp256k1-dev python3-pip
+sudo apt install -y build-essential libsecp256k1-dev libfplll-dev libgmp-dev libmpfr-dev python3-pip
 
 # Python-пакеты (fpylll + numpy)
 pip install numpy fpylll
@@ -142,13 +142,16 @@ python3 audit_cli.py bench wagner_gpu_cub_radix
 ./build/cdiv_ransac_lll_gpu --self-test 50000
 ./build/cdiv_ransac_lll_gpu data.csv --C 0x100000 --window 17 --stride 1 --draws 50000
 
-# Полный автоматический каскадный аудитор (один файл или папка --dir + GPU X-Ray + ResNet v4.0)
+# Полный автоматический каскадный аудитор (один файл или папка --dir + нативный C++ fast_dual_gen + GPU X-Ray + ResNet v4.0)
 # Проверяет: Cross-Key & Nonce Reuse, H89 GLV, LCG/Linear Step, Toroidal ResNet v4.0 / Rayleigh,
-# H45 разностные пары, H41 Near-C-Divisor (±16b), итеративный 2^23 GPU X-Ray (5b MSB, Bimodal h=2,
-# малые C=64..2^19, Mid-Bit 32/64/96, Drift, H78 Diff2, GLV, k-z) и 23 делителя C на GPU:
+# H45 разностные пары, H41 Near-C-Divisor (±16b), пакетный 2^23 GPU X-Ray + HARM_SUM + DEEP_MF
+# (5b/4.75b/4.5b MSB, Bimodal h=2, малые C=64..2^19, Mid-Bit 32/64/96, Drift, H78 Diff2, GLV, k-z),
+# лог «серой зоны» (--suspects), мост на 3.0-битный Wagner (--auto-wagner) и 23 делителя C на GPU:
 python3 python/cdiv_auto_audit.py --self-test
-python3 python/cdiv_auto_audit.py data.csv --use-resnet-v4 --deep-dual --draws 15000 --out hits.txt
-python3 python/cdiv_auto_audit.py --dir /path/to/folder --use-resnet-v4 --deep-dual --draws 15000 --out hits.txt
+python3 python/cdiv_auto_audit.py data.csv --use-resnet-v4 --deep-dual --ultra-xray --draws 15000 --out hits.txt
+python3 python/cdiv_auto_audit.py data.csv --dead-zone --suspects suspects.txt --auto-wagner   # 1k-30k подписей (до 4.5b MSB)
+python3 python/cdiv_auto_audit.py data.csv --insane-xray                                      # BKZ-36 (max_loops=2) для 150-300 подписей
+python3 python/cdiv_auto_audit.py --dir /path/to/folder --use-resnet-v4 --deep-dual --ultra-xray --out hits.txt
 
 # Автономный бенчмарк ускорения v4 FP16 cuFFT (71.1x) и 44-битный GPU BSGS (0.83 с)
 ./build/bench_csr_v4_fp16_multibatch
