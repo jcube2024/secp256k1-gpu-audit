@@ -156,6 +156,10 @@ python3 python/cdiv_auto_audit.py data.csv --insane-xray                        
 python3 python/cdiv_auto_audit.py data.csv --all-scans --out hits.txt                         # максимальное покрытие всеми методами сразу
 python3 python/cdiv_auto_audit.py --dir /path/to/folder --use-resnet-v4 --deep-dual --ultra-xray --out hits.txt
 
+# Автономный пайплайн «запустил и забыл» (resumable чекпоинты + межфайловый GLV/nonce каскад + авто-промоушен дефектов):
+python3 python/auto_pipeline.py /path/to/folder --hits pipeline_hits.txt --report pipeline_report.txt
+python3 python/auto_pipeline.py /path/to/folder --thorough --state pipeline_state.json
+
 # Автономный бенчмарк ускорения v4 FP16 cuFFT (71.1x) и 44-битный GPU BSGS (0.83 с)
 ./build/bench_csr_v4_fp16_multibatch
 ./build/gpu_bsgs_44bit

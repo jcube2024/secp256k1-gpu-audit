@@ -104,6 +104,10 @@ python3 python/cdiv_auto_audit.py data.csv --insane-xray                        
 python3 python/cdiv_auto_audit.py data.csv --all-scans --out hits.txt                         # full maximum-coverage scan
 python3 python/cdiv_auto_audit.py --dir /path/to/folder --use-resnet-v4 --deep-dual --ultra-xray --out hits.txt
 
+# Fire-and-Forget Resumable Multi-Echelon Pipeline (cross-file GLV/nonce cascade + adaptive defect promotion):
+python3 python/auto_pipeline.py /path/to/folder --hits pipeline_hits.txt --report pipeline_report.txt
+python3 python/auto_pipeline.py /path/to/folder --thorough --state pipeline_state.json
+
 # Standalone v4 FP16 cuFFT (71.1x) & 44-bit GPU BSGS (0.83s) benchmarks
 ./build/bench_csr_v4_fp16_multibatch
 ./build/gpu_bsgs_44bit
