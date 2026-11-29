@@ -723,9 +723,14 @@ def check_secp_info_and_spectral_audit(data: Dict) -> Dict:
         return out
     S, Z = data["s_list"], data["z_list"]
     inv_n = 1.0 / float(SECP_N)
-    xs = np.array([float(sv) * inv_n for sv in S[:1024]], dtype=np.float64)
+    # Canonical BIP-62 half-circle normalization: uniform on [0, 1) for pure Low-S, pure Full-S, AND mixed Low/High-S!
+    inv_half = 2.0 / float(SECP_N)
+    u_ks = np.array([float(min(sv, SECP_N - sv)) * inv_half for sv in S[:1024]], dtype=np.float64)
+    xs = u_ks
     zs = np.array([float(zv) * inv_n for zv in Z[:1024]], dtype=np.float64)
     m = len(xs)
+    s_diffs = np.diff(np.array([float(sv) * inv_n for sv in S[: min(n, 256)]], dtype=np.float64))
+    s_is_sorted = (len(s_diffs) >= 16) and (max(float(np.mean(s_diffs >= 0.0)), float(np.mean(s_diffs <= 0.0))) >= 0.90)
 
     # X79: Diff GCD
     g = 0
@@ -741,24 +746,24 @@ def check_secp_info_and_spectral_audit(data: Dict) -> Dict:
     if len(zlib.compress(raw_b, level=6)) / float(len(raw_b)) < 0.92:
         out["flags"].append("X71_COMPRESSIBLE_S")
 
-    # X78: KS-test on s_i / N (note: low-S BIP-62 normalizes s <= N/2 -> check on normalized u = 2*s/N if max(xs) <= 0.5)
-    u_ks = xs * 2.0 if float(np.max(xs)) <= 0.5001 else xs
+    # X78: KS-test on canonical s_can = min(s, N-s) / (N/2) (immune to BIP-62 low-S & mixed low/high-S!)
     u_sorted = np.sort(u_ks)
     ks_z = float(np.max(np.maximum(np.abs((np.arange(1, m + 1) / m) - u_sorted), np.abs(u_sorted - np.arange(0, m) / m)))) * math.sqrt(m)
     if ks_z >= 2.35:
         out["flags"].append(f"X78_KS_NONUNIFORM(Z={ks_z:.2f})")
 
-    # X70: Bandt-Pompe Permutation Entropy (m=4)
-    counts: Dict[Tuple[int, ...], int] = {}
-    for i in range(min(n - 3, 1000)):
-        w = S[i : i + 4]
-        pat = tuple(sorted(range(4), key=lambda k: w[k]))
-        counts[pat] = counts.get(pat, 0) + 1
-    tot_p = sum(counts.values())
-    if tot_p > 0:
-        pe = -sum((c / tot_p) * math.log2(c / tot_p) for c in counts.values()) / math.log2(24.0)
-        if pe < 0.78:
-            out["flags"].append(f"X70_LOW_PERM_ENTROPY(H={pe:.3f})")
+    # X70: Bandt-Pompe Permutation Entropy (m=4) — skip if CSV is artificially sorted by s
+    if not s_is_sorted:
+        counts: Dict[Tuple[int, ...], int] = {}
+        for i in range(min(n - 3, 1000)):
+            w = S[i : i + 4]
+            pat = tuple(sorted(range(4), key=lambda k: w[k]))
+            counts[pat] = counts.get(pat, 0) + 1
+        tot_p = sum(counts.values())
+        if tot_p > 0:
+            pe = -sum((c / tot_p) * math.log2(c / tot_p) for c in counts.values()) / math.log2(24.0)
+            if pe < 0.78:
+                out["flags"].append(f"X70_LOW_PERM_ENTROPY(H={pe:.3f})")
 
     # X74: NIST SP 800-22 DFT on lower 31 bytes of first 64 sigs
     rb64 = np.frombuffer(b"".join(sv.to_bytes(32, "little")[:31] for sv in S[:64]), dtype=np.uint8)
@@ -770,30 +775,31 @@ def check_secp_info_and_spectral_audit(data: Dict) -> Dict:
     if d_nist >= 4.5:
         out["flags"].append(f"X74_NIST_DFT_FAIL(Z={d_nist:.2f})")
 
-    # Y67: Spectral Shannon Entropy
-    xc = xs - np.mean(xs)
-    psd = np.abs(np.fft.rfft(xc))[1:] ** 2
-    if float(np.sum(psd)) > 0 and len(psd) > 4:
-        p = psd / float(np.sum(psd))
-        p = p[p > 0]
-        se = float(-np.sum(p * np.log2(p)) / math.log2(len(psd)))
-        if se < 0.72:
-            out["flags"].append(f"Y67_LOW_SPECTRAL_ENTROPY(H={se:.3f})")
+    # Y67: Spectral Shannon Entropy (skip if CSV is artificially sorted by s)
+    if not s_is_sorted:
+        xc = xs - np.mean(xs)
+        psd = np.abs(np.fft.rfft(xc))[1:] ** 2
+        if float(np.sum(psd)) > 0 and len(psd) > 4:
+            p = psd / float(np.sum(psd))
+            p = p[p > 0]
+            se = float(-np.sum(p * np.log2(p)) / math.log2(len(psd)))
+            if se < 0.72:
+                out["flags"].append(f"Y67_LOW_SPECTRAL_ENTROPY(H={se:.3f})")
 
-    # Y62: Rosenstein 3D step+3 Lyapunov divergence
-    m_ly = min(m, 256)
-    emb = np.column_stack([u_ks[: m_ly - 2], u_ks[1 : m_ly - 1], u_ks[2:m_ly]])
-    ratios = []
-    for i in range(len(emb) - 4):
-        dists = np.sum((emb[:-4] - emb[i]) ** 2, axis=1)
-        dists[max(0, i - 3) : min(len(dists), i + 4)] = 1e9
-        j = int(np.argmin(dists))
-        d0 = math.sqrt(float(dists[j]))
-        d3 = math.sqrt(float(np.sum((emb[i + 3] - emb[j + 3]) ** 2)))
-        if d0 > 1e-9:
-            ratios.append(d3 / d0)
-    if ratios and float(np.median(ratios)) < 2.15:
-        out["flags"].append(f"Y62_LOW_DIM_CHAOS_LYAPUNOV(ratio={float(np.median(ratios)):.2f})")
+        # Y62: Rosenstein 3D step+3 Lyapunov divergence
+        m_ly = min(m, 256)
+        emb = np.column_stack([u_ks[: m_ly - 2], u_ks[1 : m_ly - 1], u_ks[2:m_ly]])
+        ratios = []
+        for i in range(len(emb) - 4):
+            dists = np.sum((emb[:-4] - emb[i]) ** 2, axis=1)
+            dists[max(0, i - 3) : min(len(dists), i + 4)] = 1e9
+            j = int(np.argmin(dists))
+            d0 = math.sqrt(float(dists[j]))
+            d3 = math.sqrt(float(np.sum((emb[i + 3] - emb[j + 3]) ** 2)))
+            if d0 > 1e-9:
+                ratios.append(d3 / d0)
+        if ratios and float(np.median(ratios)) < 2.15:
+            out["flags"].append(f"Y62_LOW_DIM_CHAOS_LYAPUNOV(ratio={float(np.median(ratios)):.2f})")
 
     # X72: 16x16 Nibble Markov Chi2 on lower 31 bytes (bits 0..247, immune to BIP-62 low-S bit 255!)
     trans = [0] * 256

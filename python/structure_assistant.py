@@ -60,9 +60,9 @@ def extract_structural_features(
 
     S, Z = s_list[:n], z_list[:n]
     inv_m = 1.0 / float(modulus)
-    xs = np.array([float(v % modulus) * inv_m for v in S], dtype=np.float64)
+    # Canonical BIP-62 half-circle normalization: uniform on [0, 1) for pure Low-S, pure Full-S, AND mixed Low/High-S!
+    xs_u = np.array([float(min(v % modulus, modulus - (v % modulus))) * (2.0 * inv_m) for v in S], dtype=np.float64) if low_s_aware else np.array([float(v % modulus) * inv_m for v in S], dtype=np.float64)
     xz = np.array([float(v % modulus) * inv_m for v in Z], dtype=np.float64)
-    xs_u = xs * 2.0 if (low_s_aware and float(np.max(xs)) <= 0.5001) else xs
     sqrt_n = math.sqrt(float(n))
 
     def _ks_z(u_arr: np.ndarray) -> float:
@@ -245,14 +245,19 @@ def analyze_directory_files(files: List[str], dist_thresh: float = 9.5) -> Dict:
         counts.append(d["count"])
     if not items:
         return {"mode": "files", "items": [], "n_clusters": 0, "n_anomalies": 0}
-    ref_n = int(np.median(counts))
-    model = CleanReferenceModel(ref_n=ref_n)
+    # Bucket CleanReferenceModel by sample size (64, 128, 256, 512) so mixed-size folders have 0 FP!
+    model_cache: Dict[int, CleanReferenceModel] = {}
+    def _get_model(cnt: int) -> CleanReferenceModel:
+        b = 64 if cnt < 96 else (128 if cnt < 192 else (256 if cnt < 384 else 512))
+        if b not in model_cache:
+            model_cache[b] = CleanReferenceModel(ref_n=b)
+        return model_cache[b]
     X = np.vstack(feats)
-    Z = model.transform(X)
+    Z = np.vstack([_get_model(items[i]["count"]).transform(X[i : i + 1]) for i in range(len(items))])
     coords, labels = cluster_feature_matrix(Z, dist_thresh=dist_thresh)
     Z_cl = np.clip(Z, -15.0, 15.0)
     for i, it in enumerate(items):
-        sc = model.score_one(X[i])
+        sc = _get_model(it["count"]).score_one(X[i])
         it.update(sc)
         it["cluster"], it["x"], it["y"] = int(labels[i]), float(coords[i, 0]), float(coords[i, 1])
         if len(items) > 1:
@@ -262,6 +267,7 @@ def analyze_directory_files(files: List[str], dist_thresh: float = 9.5) -> Dict:
             it["nearest_twin"] = f"{items[j]['label']} (d={dists[j]:.2f})"
         else:
             it["nearest_twin"] = "-"
+    ref_n = int(np.median(counts))
     return {"mode": "files", "items": items, "n_clusters": len(set(int(x) for x in labels)), "n_anomalies": sum(1 for it in items if it["is_anomaly"]), "ref_n": ref_n}
 
 
