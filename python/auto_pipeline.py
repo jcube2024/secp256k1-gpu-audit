@@ -512,6 +512,20 @@ def main():
         res = run_echelon1_fast(fp, file_cache[fp])
         if res is not None:
             record_hit(fp, res[0], res[1])
+        else:
+            # Fast interdisciplinary Geo/Topo/Chaos check (~70 ms): flags nonlinear/chaotic/ring anomalies as suspects
+            try:
+                import toroidal_topo_chaos as ttc
+                d_cur = file_cache[fp]
+                geo = ttc.run_interdisciplinary_scan(d_cur["r_list"], d_cur["s_list"], d_cur["t_list"], d_cur["u_list"])
+                if geo["anomaly"]:
+                    state["suspects"][fp] = {
+                        "h1": 0.0, "hs": 0.0, "dmf": 0.0, "n": d_cur["count"],
+                        "geo": f"OT={geo['ot']['max_z']:.1f},RQA={geo['rqa']['z_rqa']:.1f},TDA={geo['tda']['max_z']:.1f}",
+                    }
+                    print(f"  >>> [E1 GEO/TOPO/CHAOS ALERT] {os.path.basename(fp)} -> queued for Echelon 3 escalation!")
+            except Exception:
+                pass
         e1_set.add(fp)
         state["e1_done"] = sorted(e1_set)
         save_state(args.state, state)

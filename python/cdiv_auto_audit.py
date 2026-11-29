@@ -732,6 +732,7 @@ def _run_gpu_xray_batch(
             "ccf_even_snr": 0.0, "ccf_even_sub": 0.0,
             "dmf_snr": 0.0, "dmf_sub": 0.0,
             "clean_res_snr": 0.0, "clean_res_sub": 0.0,
+            "omp_peaks": [],
             "n_pairs": n_p,
         }
 
@@ -876,6 +877,16 @@ def _run_gpu_xray_batch(
                     out[cur_tag]["clean_res_snr"] = float(tok.split("=")[1])
                 elif tok.startswith("SUB_BIN="):
                     out[cur_tag]["clean_res_sub"] = float(tok.split("=")[1])
+        elif cur_tag and ln.startswith("OMP_PEAK "):
+            toks = ln.split()
+            pk_id = int(toks[1])
+            pk_snr, pk_sub = 0.0, 0.0
+            for tok in toks[2:]:
+                if tok.startswith("SNR="):
+                    pk_snr = float(tok.split("=")[1])
+                elif tok.startswith("SUB_BIN="):
+                    pk_sub = float(tok.split("=")[1])
+            out[cur_tag]["omp_peaks"].append((pk_id, pk_snr, pk_sub))
     return out
 
 
@@ -937,6 +948,7 @@ def fast_gpu_dual_xray(
     ccf_even_snr, ccf_even_sub = prim["ccf_even_snr"], prim["ccf_even_sub"]
     dmf_snr, dmf_sub = prim["dmf_snr"], prim["dmf_sub"]
     clean_res_snr, clean_res_sub = prim["clean_res_snr"], prim["clean_res_sub"]
+    omp_peaks = prim.get("omp_peaks", [])
     horne_snr, horne_sub = 0.0, 0.0
     bit_stack_snr, bit_stack_sub = 0.0, 0.0
 
@@ -1118,6 +1130,10 @@ def fast_gpu_dual_xray(
         "dmf_snr": dmf_snr,
         "clean_res_snr": clean_res_snr,
         "clean_d2_approx": clean_d2_approx,
+        "omp_peaks": [
+            (pk_id, pk_snr, int(round((pk_sub / float(1 << 23)) * float(N_ORDER))) % N_ORDER)
+            for pk_id, pk_snr, pk_sub in omp_peaks
+        ],
         "horne_snr": horne_snr,
         "bit_stack_snr": bit_stack_snr,
         "suspect": suspect,
@@ -1545,6 +1561,27 @@ def run_audit(
         return True
     print(f"[2.5] H45 (diff-pairs) & H41 (Near-C-Divisor <=16b jitter): clean ({time.perf_counter() - t0_h:.3f}s).")
 
+    # Step 2.6: Interdisciplinary Geometric/Topological/Chaos Scan (~0.07s: Optimal Transport + Takens RQA + TDA T^2)
+    try:
+        import toroidal_topo_chaos as ttc
+        geo = ttc.run_interdisciplinary_scan(data["r_list"], data["s_list"], data["t_list"], data["u_list"])
+        if geo["anomaly"]:
+            flags_g = []
+            if geo["ot"]["anomaly"]:
+                flags_g.append(f"OT({geo['ot']['best_channel']},Z={geo['ot']['max_z']:.2f},W1={geo['ot']['best_w1']:.4f})")
+            if geo["rqa"]["anomaly"]:
+                flags_g.append(f"CHAOS_RQA(DET={geo['rqa']['det']:.3f},Z={geo['rqa']['z_rqa']:.2f},D2={geo['rqa']['d2']:.2f})")
+            if geo["tda"]["anomaly"]:
+                flags_g.append(f"TDA({geo['tda']['best_plane']},Z={geo['tda']['max_z']:.2f})")
+            print(f"[2.6] Geo/Topo/Chaos ALERT ({geo['elapsed_s']*1000:.1f}ms): " + " | ".join(flags_g))
+            if suspects_log:
+                append_hit_log(suspects_log, csv_path, "GEO_TOPO_CHAOS_ANOMALY", " | ".join(flags_g))
+        else:
+            print(f"[2.6] Geo/Topo/Chaos (OT+RQA+TDA): clean ({geo['elapsed_s']*1000:.1f}ms | "
+                  f"OT={geo['ot']['max_z']:.2f}σ, RQA={geo['rqa']['z_rqa']:.2f}σ/D2={geo['rqa']['d2']:.2f}, TDA={geo['tda']['max_z']:.2f}σ).")
+    except Exception:
+        pass
+
     # Step 2.75 (optional --deep-dual / --ultra-xray / --dead-zone / --insane-xray / --lsb / --full-bits):
     # Native C++ POSIX fork-pool BKZ + GPU 2^23 cuFFT X-Ray + HARPS CCF + DEEP_MF + CLEAN + Horne!
     if (deep_dual or ultra_xray or dead_zone or insane_xray or lsb_scan or full_bits) and n >= 60:
@@ -1569,7 +1606,11 @@ def run_audit(
         print(f"[2.75] GPU Dual-Lattice X-Ray ({br['elapsed_s']:.2f}s, {br['n_pairs']} pairs): "
               f"verdict={br['verdict']} | h1={br['snr_h1']:.2f}, hs={br['hs_snr']:.2f}{dmf_info}{ccf_info}{horne_info}{bstack_info}{clean_info}, "
               f"best_h=h{bh_k}({bh_snr:.2f}), best_C={bd_name}({bd_snr:.2f}){ext_info}")
-        if br.get("clean_res_snr", 0.0) >= 5.4:
+        if br.get("omp_peaks"):
+            for pk_id, pk_snr, pk_d in br["omp_peaks"]:
+                print(f"  >>> [COMPRESSED SENSING OMP PEAK #{pk_id}] Residual SNR={pk_snr:.2f} "
+                      f"(mixed key/mode #{pk_id}: d_approx=0x{pk_d:064x})")
+        elif br.get("clean_res_snr", 0.0) >= 5.4:
             print(f"  >>> [HOGBOM CLEAN 2ND-SIGNAL ALERT] Residual peak SNR={br['clean_res_snr']:.2f} "
                   f"(possible mixed 2nd key / multi-leak: d2_approx=0x{br['clean_d2_approx']:064x})")
         if br.get("suspect") and suspects_log:

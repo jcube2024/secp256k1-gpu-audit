@@ -117,12 +117,17 @@ __global__ void store_norm_power_kernel(
     out_p[i] = (re * re + im * im) * inv_mean_p;
 }
 
-__global__ void scatter_clean_kernel(
+struct OmpModel {
+    int k;
+    double theta[4];
+    double a_re[4];
+    double a_im[4];
+};
+
+__global__ void scatter_omp_kernel(
     const DualPair * __restrict__ pairs,
     int n_pairs,
-    double theta1,
-    double a1_re,
-    double a1_im,
+    OmpModel model,
     cufftComplex * __restrict__ buf
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -132,16 +137,18 @@ __global__ void scatter_clean_kernel(
     const double TWO_PI = 6.283185307179586476925286766559;
     double w = (double)pairs[i].weight;
     double ang_obs = TWO_PI * pairs[i].phi;
-    double obs_re = cos(ang_obs) * w;
-    double obs_im = sin(ang_obs) * w;
-    // Subtract dirty-beam model: A1 * w * exp(-2*pi*i * T * theta1)
-    double ang_mod = -TWO_PI * ((double)t1 * theta1);
-    double m_c = cos(ang_mod);
-    double m_s = sin(ang_mod);
-    double mod_re = w * (a1_re * m_c - a1_im * m_s);
-    double mod_im = w * (a1_re * m_s + a1_im * m_c);
-    atomicAdd(&buf[bin].x, (float)(obs_re - mod_re));
-    atomicAdd(&buf[bin].y, (float)(obs_im - mod_im));
+    double res_re = cos(ang_obs) * w;
+    double res_im = sin(ang_obs) * w;
+    // Subtract joint Compressed-Sensing OMP dirty-beam model across all k detected peaks
+    for (int m = 0; m < model.k; m++) {
+        double ang_m = -TWO_PI * ((double)t1 * model.theta[m]);
+        double mc = cos(ang_m);
+        double ms = sin(ang_m);
+        res_re -= w * (model.a_re[m] * mc - model.a_im[m] * ms);
+        res_im -= w * (model.a_re[m] * ms + model.a_im[m] * mc);
+    }
+    atomicAdd(&buf[bin].x, (float)res_re);
+    atomicAdd(&buf[bin].y, (float)res_im);
 }
 
 __global__ void ccf_mask_4h_kernel(
@@ -469,53 +476,101 @@ int main(int argc, char **argv) {
             }
         }
 
-        // 1-Step Hogbom CLEAN (dirty-beam subtraction in (u,v)-plane to expose hidden 2nd key/signal)
+        // Multi-Step Compressed Sensing OMP (up to K=4 simultaneous peaks via joint complex Gram solve)
         if (h1_snr >= 5.4) {
             const double TWO_PI = 6.283185307179586476925286766559;
-            double theta1 = h1_sub / (double)FFT_SIZE;
-            double sum_re = 0.0, sum_im = 0.0, sum_w2 = 0.0;
-            for (int i = 0; i < n_pairs; i++) {
-                double w = (double)h_pairs[i].weight;
-                double w2 = w * w;
-                double ang = TWO_PI * (h_pairs[i].phi + (double)h_pairs[i].T * theta1);
-                sum_re += w2 * cos(ang);
-                sum_im += w2 * sin(ang);
-                sum_w2 += w2;
-            }
-            double inv_w2 = (sum_w2 > 1e-12) ? (1.0 / sum_w2) : 0.0;
-            double a1_re = sum_re * inv_w2;
-            double a1_im = sum_im * inv_w2;
+            OmpModel omp = {};
+            omp.k = 1;
+            omp.theta[0] = h1_sub / (double)FFT_SIZE;
 
-            cudaMemset(d_buf, 0, (size_t)FFT_SIZE * sizeof(cufftComplex));
-            int grid = (n_pairs + 255) / 256;
-            scatter_clean_kernel<<<grid, 256>>>(d_pairs, n_pairs, theta1, a1_re, a1_im, d_buf);
-            cufftExecC2C(plan, d_buf, d_buf, CUFFT_INVERSE);
-            spec_stats_kernel<<<STATS_BLOCKS, 256>>>(d_buf, FFT_SIZE, d_bmax, d_bidx, d_bsum2);
-            cudaMemcpy(h_bmax.data(), d_bmax, STATS_BLOCKS * sizeof(float), cudaMemcpyDeviceToHost);
-            cudaMemcpy(h_bidx.data(), d_bidx, STATS_BLOCKS * sizeof(int), cudaMemcpyDeviceToHost);
-            cudaMemcpy(h_bsum2.data(), d_bsum2, STATS_BLOCKS * sizeof(double), cudaMemcpyDeviceToHost);
-            float cmax = 0.0f; int cidx = 0; double csum2 = 0.0;
-            for (int b = 0; b < STATS_BLOCKS; b++) {
-                csum2 += h_bsum2[b];
-                if (h_bmax[b] > cmax) { cmax = h_bmax[b]; cidx = h_bidx[b]; }
+            for (int step = 0; step < 4; step++) {
+                int K = omp.k;
+                // Build K x K Hermitian Gram matrix G and RHS b: G[p,q] = sum w^2 exp(2pi i T (theta_p - theta_q))
+                double G_re[4][4] = {}, G_im[4][4] = {}, b_re[4] = {}, b_im[4] = {};
+                for (int i = 0; i < n_pairs; i++) {
+                    double w2 = (double)h_pairs[i].weight * (double)h_pairs[i].weight;
+                    double t_d = (double)h_pairs[i].T;
+                    double phi_i = h_pairs[i].phi;
+                    double pc[4], ps[4];
+                    for (int p = 0; p < K; p++) {
+                        double ang = TWO_PI * (t_d * omp.theta[p]);
+                        pc[p] = cos(ang);
+                        ps[p] = sin(ang);
+                        double ab = TWO_PI * (phi_i + t_d * omp.theta[p]);
+                        b_re[p] += w2 * cos(ab);
+                        b_im[p] += w2 * sin(ab);
+                    }
+                    for (int p = 0; p < K; p++) {
+                        for (int q = 0; q < K; q++) {
+                            // exp(i*(ang_p - ang_q)) = (pc[p]+i*ps[p])*(pc[q]-i*ps[q])
+                            G_re[p][q] += w2 * (pc[p] * pc[q] + ps[p] * ps[q]);
+                            G_im[p][q] += w2 * (ps[p] * pc[q] - pc[p] * ps[q]);
+                        }
+                    }
+                }
+                // Solve K x K complex linear system via Gauss-Jordan (tiny K <= 4)
+                double A_re[4][5] = {}, A_im[4][5] = {};
+                for (int p = 0; p < K; p++) {
+                    for (int q = 0; q < K; q++) { A_re[p][q] = G_re[p][q]; A_im[p][q] = G_im[p][q]; }
+                    A_re[p][K] = b_re[p]; A_im[p][K] = b_im[p];
+                    A_re[p][p] += 1e-12;
+                }
+                for (int p = 0; p < K; p++) {
+                    double piv_r = A_re[p][p], piv_i = A_im[p][p];
+                    double mag2 = piv_r * piv_r + piv_i * piv_i + 1e-30;
+                    double inv_r = piv_r / mag2, inv_i = -piv_i / mag2;
+                    for (int q = p; q <= K; q++) {
+                        double tr = A_re[p][q] * inv_r - A_im[p][q] * inv_i;
+                        double ti = A_re[p][q] * inv_i + A_im[p][q] * inv_r;
+                        A_re[p][q] = tr; A_im[p][q] = ti;
+                    }
+                    for (int r = 0; r < K; r++) {
+                        if (r == p) continue;
+                        double fr = A_re[r][p], fi = A_im[r][p];
+                        for (int q = p; q <= K; q++) {
+                            A_re[r][q] -= (fr * A_re[p][q] - fi * A_im[p][q]);
+                            A_im[r][q] -= (fr * A_im[p][q] + fi * A_re[p][q]);
+                        }
+                    }
+                }
+                for (int p = 0; p < K; p++) { omp.a_re[p] = A_re[p][K]; omp.a_im[p] = A_im[p][K]; }
+
+                cudaMemset(d_buf, 0, (size_t)FFT_SIZE * sizeof(cufftComplex));
+                int grid = (n_pairs + 255) / 256;
+                scatter_omp_kernel<<<grid, 256>>>(d_pairs, n_pairs, omp, d_buf);
+                cufftExecC2C(plan, d_buf, d_buf, CUFFT_INVERSE);
+                spec_stats_kernel<<<STATS_BLOCKS, 256>>>(d_buf, FFT_SIZE, d_bmax, d_bidx, d_bsum2);
+                cudaMemcpy(h_bmax.data(), d_bmax, STATS_BLOCKS * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(h_bidx.data(), d_bidx, STATS_BLOCKS * sizeof(int), cudaMemcpyDeviceToHost);
+                cudaMemcpy(h_bsum2.data(), d_bsum2, STATS_BLOCKS * sizeof(double), cudaMemcpyDeviceToHost);
+                float cmax = 0.0f; int cidx = 0; double csum2 = 0.0;
+                for (int b = 0; b < STATS_BLOCKS; b++) {
+                    csum2 += h_bsum2[b];
+                    if (h_bmax[b] > cmax) { cmax = h_bmax[b]; cidx = h_bidx[b]; }
+                }
+                double crms = sqrt(csum2 / (double)FFT_SIZE) + 1e-12;
+                double csnr = (double)cmax / crms;
+                cufftComplex c_m1, c_0, c_p1;
+                cudaMemcpy(&c_m1, d_buf + ((cidx - 1) & FFT_MASK), sizeof(cufftComplex), cudaMemcpyDeviceToHost);
+                cudaMemcpy(&c_0,  d_buf + cidx,                    sizeof(cufftComplex), cudaMemcpyDeviceToHost);
+                cudaMemcpy(&c_p1, d_buf + ((cidx + 1) & FFT_MASK), sizeof(cufftComplex), cudaMemcpyDeviceToHost);
+                double y_m1 = hypot((double)c_m1.x, (double)c_m1.y);
+                double y_0  = hypot((double)c_0.x,  (double)c_0.y);
+                double y_p1 = hypot((double)c_p1.x, (double)c_p1.y);
+                double denom = (y_m1 - 2.0 * y_0 + y_p1);
+                double delta = (fabs(denom) > 1e-12) ? (0.5 * (y_m1 - y_p1) / denom) : 0.0;
+                if (delta > 0.5) delta = 0.5;
+                if (delta < -0.5) delta = -0.5;
+                double csub = (double)cidx + delta;
+                if (csub < 0.0) csub += (double)FFT_SIZE;
+                if (csub >= (double)FFT_SIZE) csub -= (double)FFT_SIZE;
+                if (step == 0) {
+                    printf("CLEAN_RES SNR=%.3f PEAK_BIN=%d SUB_BIN=%.4f\n", csnr, cidx, csub);
+                }
+                if (csnr < 5.4 || omp.k >= 4) break;
+                printf("OMP_PEAK %d SNR=%.3f PEAK_BIN=%d SUB_BIN=%.4f\n", omp.k + 1, csnr, cidx, csub);
+                omp.theta[omp.k++] = csub / (double)FFT_SIZE;
             }
-            double crms = sqrt(csum2 / (double)FFT_SIZE) + 1e-12;
-            double csnr = (double)cmax / crms;
-            cufftComplex c_m1, c_0, c_p1;
-            cudaMemcpy(&c_m1, d_buf + ((cidx - 1) & FFT_MASK), sizeof(cufftComplex), cudaMemcpyDeviceToHost);
-            cudaMemcpy(&c_0,  d_buf + cidx,                    sizeof(cufftComplex), cudaMemcpyDeviceToHost);
-            cudaMemcpy(&c_p1, d_buf + ((cidx + 1) & FFT_MASK), sizeof(cufftComplex), cudaMemcpyDeviceToHost);
-            double y_m1 = hypot((double)c_m1.x, (double)c_m1.y);
-            double y_0  = hypot((double)c_0.x,  (double)c_0.y);
-            double y_p1 = hypot((double)c_p1.x, (double)c_p1.y);
-            double denom = (y_m1 - 2.0 * y_0 + y_p1);
-            double delta = (fabs(denom) > 1e-12) ? (0.5 * (y_m1 - y_p1) / denom) : 0.0;
-            if (delta > 0.5) delta = 0.5;
-            if (delta < -0.5) delta = -0.5;
-            double csub = (double)cidx + delta;
-            if (csub < 0.0) csub += (double)FFT_SIZE;
-            if (csub >= (double)FFT_SIZE) csub -= (double)FFT_SIZE;
-            printf("CLEAN_RES SNR=%.3f PEAK_BIN=%d SUB_BIN=%.4f\n", csnr, cidx, csub);
         }
 
         // Adaptive Neyman-Pearson Deep Matched-Filter (c = pi^2 / (6 * 4^4) = 0.00642 for 4-bit leaks)

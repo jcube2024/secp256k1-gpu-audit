@@ -54,7 +54,7 @@ Public ECDSA Signatures (t_i, u_i)  [Strictly Zero-Knowledge]
 ```
 
 ### Repository Structure
-- `audit_cli.py` & `python/` — Unified `(r, s, z)` CLI auditor, resumable cross-file pipeline (`auto_pipeline.py`), automated cascade (`cdiv_auto_audit.py`), synthetic ZK generator, Smooth `C-Divisor` catalog, Blind Multi-Divisor Router, GSO Controller, `IRLS-Huber`, and `G6K` exporters.
+- `audit_cli.py` & `python/` — Unified `(r, s, z)` CLI auditor, resumable cross-file pipeline (`auto_pipeline.py`), automated cascade (`cdiv_auto_audit.py`), geometric/topological/chaos & factor-graph BP detectors (`toroidal_topo_chaos.py`), synthetic ZK generator, Smooth `C-Divisor` catalog, Blind Multi-Divisor Router, GSO Controller, `IRLS-Huber`, and `G6K` exporters.
 - `cuda/` — All **17 standalone CUDA engines** (`make -j4 all` builds into `build/`), including `toroidal_resnet_v4`, `cdiv_ransac_lll_gpu`, and `gpu_dual_xray`.
 - `cpp/` — Native C++17 `libfplll` POSIX fork-pool dual-pair generator (`fast_dual_gen.cpp`) with GNR pruning strategies.
 - `s4_solver/` — Semaev $S_3, S_4$ X-only Vieta + $H_C$-stream $O(W^{1/3})$ interval solver.
