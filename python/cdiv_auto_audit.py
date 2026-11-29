@@ -496,7 +496,8 @@ def _dual_lll_worker(args_tup):
     dim = m + 2
     W = 1 << w_bits
     W_sum = W * 32
-    T_limit = 1 << 20
+    # 8x oversampling in 2^21 FFT (|T| < 2^18 -> <2% sinc rolloff!)
+    T_limit = 1 << 18
     M = IntegerMatrix(dim, dim)
     M[0, 0] = N_ORDER
     for i, si in enumerate(sub):
@@ -515,24 +516,19 @@ def _dual_lll_worker(args_tup):
             continue
         a = [int(M[r, i + 1]) // W for i in range(m)]
         a_sq = sum(x * x for x in a)
-        if 0 < a_sq <= 3000:
+        if 0 < a_sq <= 2500:
             U = sum(a[i] * u_list[sub[i]] for i in range(m)) % N_ORDER
-            out.append((T, float(U) * inv_N))
+            # Matched-filter optimal weight for 5-6 bit leaks: exp(-0.0016 * ||a||^2)
+            w_mf = math.exp(-0.0016 * float(a_sq))
+            out.append((T, float(U) * inv_N, w_mf))
     return out
 
 
-def fast_gpu_dual_xray(
-    t_list: List[int], u_list: List[int], n_subsets: int = 24
-) -> Dict:
-    """
-    Fast 16-core LLL + GPU cuFFT (2^21-point, h=1..8) Dual-Lattice Spectral X-Ray.
-    ~30x faster than single-core BKZ-16 (~0.6s vs 18s) with 5x more dual pairs!
-    """
-    t0 = time.perf_counter()
+def _run_gpu_xray_on_tu(t_list: List[int], u_list: List[int], n_subsets: int = 24, max_h: int = 8) -> Tuple[Dict[int, float], int, int]:
+    """Run parallel LLL + GPU cuFFT matched-filter X-Ray on given (t_list, u_list)."""
     m = min(100, len(t_list))
     if m < 60:
-        return {"verdict": "CLEAN", "snr_h1": 0.0, "best_h": (1, 0.0), "n_pairs": 0, "elapsed_s": 0.0, "engine": "NONE"}
-
+        return {}, 0, 0
     w_bits = 14 if m >= 95 else 12
     n_workers = min(os.cpu_count() or 4, n_subsets)
     tasks = [(t_list, u_list, m, w_bits, 133700 + i) for i in range(n_subsets)]
@@ -543,36 +539,69 @@ def fast_gpu_dual_xray(
 
     xray_bin = os.path.join(REPO_ROOT, "build", "gpu_dual_xray")
     if len(pairs) < 48 or not os.path.isfile(xray_bin):
-        return {"verdict": "CLEAN", "snr_h1": 0.0, "best_h": (1, 0.0), "n_pairs": len(pairs),
-                "elapsed_s": time.perf_counter() - t0, "engine": "NONE"}
+        return {}, 0, len(pairs)
 
     with tempfile.NamedTemporaryFile("wb", suffix=".bin", delete=False) as bf:
         bin_path = bf.name
-        for T, phi in pairs:
-            bf.write(struct.pack("<qd", T, phi))
+        for T, phi, w_mf in pairs:
+            bf.write(struct.pack("<qdff", T, phi, w_mf, 0.0))
     try:
-        proc = subprocess.run([xray_bin, bin_path, "8"], capture_output=True, text=True)
+        proc = subprocess.run([xray_bin, bin_path, str(max_h)], capture_output=True, text=True)
     finally:
         if os.path.exists(bin_path):
             os.remove(bin_path)
 
     h_snrs = {}
+    peak_bin_h1 = 0
     for ln in proc.stdout.splitlines():
         if ln.startswith("HARM "):
             toks = ln.split()
             h_i = int(toks[1])
             snr_i = float(toks[2].split("=")[1])
             h_snrs[h_i] = snr_i
+            if h_i == 1 and len(toks) >= 4:
+                peak_bin_h1 = int(toks[3].split("=")[1])
+    return h_snrs, peak_bin_h1, len(pairs)
 
-    dt = time.perf_counter() - t0
+
+def fast_gpu_dual_xray(
+    t_list: List[int], u_list: List[int], n_subsets: int = 24, probe_small_c: bool = True
+) -> Dict:
+    """
+    Fast 16-core LLL + GPU cuFFT Matched-Filter X-Ray (8x oversampled, h=1..8):
+      - Detects 5-16 bit hidden MSB leaks & non-convex bimodal/trimodal leaks inside k_i.
+      - Symbiosis #3: probes small hidden C-Divisors (C=64 covering all 2^6..2^19,
+        C=192 for N-1 smooth, C=1000 for decimal) even with UNKNOWN common remainder r_0!
+    """
+    t0 = time.perf_counter()
+    h_snrs, peak_bin, n_pairs = _run_gpu_xray_on_tu(t_list, u_list, n_subsets=n_subsets, max_h=8)
     if not h_snrs:
-        return {"verdict": "CLEAN", "snr_h1": 0.0, "best_h": (1, 0.0), "n_pairs": len(pairs), "elapsed_s": dt, "engine": "NONE"}
+        return {"verdict": "CLEAN", "snr_h1": 0.0, "best_h": (1, 0.0), "best_div": ("NONE", 0.0),
+                "n_pairs": n_pairs, "peak_bin": 0, "elapsed_s": time.perf_counter() - t0, "engine": "NONE"}
 
     snr_h1 = h_snrs.get(1, 0.0)
     best_h = max(h_snrs, key=lambda k: h_snrs[k])
     best_snr = h_snrs[best_h]
+
+    # Symbiosis #3: Probe small C-Divisors (C=64 covers ALL 2^6..2^19, C=192 covers 3*2^6, C=1000 covers decimal!)
+    best_div_name, best_div_snr = "NONE", 0.0
+    if probe_small_c and snr_h1 < 5.8:
+        for d_name, c_val in (("C=64(2^6..2^19)", 64), ("C=192(N-1)", 192), ("C=1000(dec)", 1000)):
+            inv_c = pow(c_val, -1, N_ORDER)
+            t_div = [(t * inv_c) % N_ORDER for t in t_list]
+            u_div = [(u * inv_c) % N_ORDER for u in u_list]
+            d_snrs, _, _ = _run_gpu_xray_on_tu(t_div, u_div, n_subsets=16, max_h=1)
+            s_div = d_snrs.get(1, 0.0)
+            if s_div > best_div_snr:
+                best_div_snr = s_div
+                best_div_name = d_name
+
+    dt = time.perf_counter() - t0
     THRESH = 5.8
-    if best_h >= 2 and best_snr >= THRESH and snr_h1 < THRESH:
+    if best_div_snr >= THRESH and best_div_snr > best_snr * 1.15:
+        verdict = f"MODULAR_{best_div_name}"
+        engine = f"C-Divisor ({best_div_name}) -> BKZ-36 / G6K / cdivisor_v4_fp16_cufft"
+    elif best_h >= 2 and best_snr >= THRESH and snr_h1 < THRESH:
         verdict = f"NONCONVEX_{best_h}MODAL (h={best_h})"
         engine = f"{best_h}th-Harmonic G6K -> cuFFT"
     elif snr_h1 >= THRESH:
@@ -586,8 +615,10 @@ def fast_gpu_dual_xray(
         "verdict": verdict,
         "snr_h1": snr_h1,
         "best_h": (best_h, best_snr),
+        "best_div": (best_div_name, best_div_snr),
         "h_snrs": h_snrs,
-        "n_pairs": len(pairs),
+        "n_pairs": n_pairs,
+        "peak_bin": peak_bin,
         "elapsed_s": dt,
         "engine": engine,
     }
@@ -804,8 +835,9 @@ def run_audit(
     if deep_dual and n >= 60:
         br = fast_gpu_dual_xray(data["t_list"], data["u_list"])
         bh_k, bh_snr = br["best_h"]
+        bd_name, bd_snr = br["best_div"]
         print(f"[2.75] GPU Dual-Lattice X-Ray ({br['elapsed_s']:.2f}s, {br['n_pairs']} pairs): "
-              f"verdict={br['verdict']} | h1={br['snr_h1']:.2f}, best_h=h{bh_k}({bh_snr:.2f})")
+              f"verdict={br['verdict']} | h1={br['snr_h1']:.2f}, best_h=h{bh_k}({bh_snr:.2f}), best_C={bd_name}({bd_snr:.2f})")
         if br["verdict"] != "CLEAN":
             det = (
                 f"verdict={br['verdict']} | recommended_engine={br['engine']}\n"

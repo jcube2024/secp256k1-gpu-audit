@@ -27,6 +27,8 @@
 struct DualPair {
     int64_t T;
     double phi;
+    float weight;
+    float pad;
 };
 
 __global__ void scatter_phasors_kernel(
@@ -40,8 +42,9 @@ __global__ void scatter_phasors_kernel(
     int64_t t_h = pairs[i].T * (int64_t)h;
     int bin = (int)(t_h & (int64_t)FFT_MASK);
     double ang = 6.283185307179586476925286766559 * (pairs[i].phi * (double)h);
-    float c = (float)cos(ang);
-    float s = (float)sin(ang);
+    float w = pairs[i].weight;
+    float c = (float)cos(ang) * w;
+    float s = (float)sin(ang) * w;
     atomicAdd(&buf[bin].x, c);
     atomicAdd(&buf[bin].y, s);
 }
