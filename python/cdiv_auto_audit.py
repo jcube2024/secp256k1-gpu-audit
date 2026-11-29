@@ -1661,6 +1661,24 @@ def run_audit(
     except Exception:
         pass
 
+    # Step 2.68: Unsupervised 20D Structural Window Clustering & Regime-Shift Assistant (n >= 256)
+    if n >= 256:
+        try:
+            import structure_assistant as sa
+            sa_w = sa.analyze_intra_file_windows(data, window_size=128, step_size=128)
+            if sa_w["n_anomalies"] > 0:
+                top_w = max(sa_w["items"], key=lambda z: z["anomaly_score"])
+                sa_msg = (
+                    f"anomalous_windows={sa_w['n_anomalies']}/{len(sa_w['items'])}, "
+                    f"shifts={len(sa_w.get('regime_shifts', []))}, "
+                    f"top={top_w['label']} (score={top_w['anomaly_score']:.2f}: {', '.join(top_w['top_drivers'])})"
+                )
+                print(f"[2.68] STRUCTURE ASSISTANT ALERT: {sa_msg}")
+                if suspects_log:
+                    append_hit_log(suspects_log, csv_path, "SECP_STRUCTURE_WINDOW_ANOMALY", sa_msg)
+        except Exception:
+            pass
+
     # Step 2.75 (optional --deep-dual / --ultra-xray / --dead-zone / --insane-xray / --lsb / --full-bits):
     # Native C++ POSIX fork-pool BKZ + GPU 2^23 cuFFT X-Ray + HARPS CCF + DEEP_MF + CLEAN + Horne!
     if (deep_dual or ultra_xray or dead_zone or insane_xray or lsb_scan or full_bits) and n >= 60:

@@ -543,6 +543,41 @@ def main():
         e1_set.add(fp)
         state["e1_done"] = sorted(e1_set)
         save_state(args.state, state)
+
+    # Echelon 1.5: Unsupervised 20D Structural Clustering & Multivariate Anomaly Triage
+    try:
+        import structure_assistant as sa
+
+        unsolved_elig = [fp for fp in ordered_files if fp not in state["solved"] and file_cache[fp]["count"] >= 64]
+        sa_res = None
+        if len(unsolved_elig) >= 2:
+            sa_res = sa.analyze_directory_files(unsolved_elig)
+            print(f"  [E1.5 STRUCTURE ASSISTANT] files={len(sa_res['items'])} | clusters={sa_res['n_clusters']} | anomalies={sa_res['n_anomalies']}")
+            for it in sa_res["items"]:
+                if it["is_anomaly"]:
+                    fp_a = it["path"]
+                    state["suspects"].setdefault(fp_a, {"h1": 0.0, "hs": 0.0, "dmf": 0.0, "n": it["count"]})
+                    state["suspects"][fp_a]["struct_score"] = round(it["anomaly_score"], 2)
+                    state["suspects"][fp_a]["struct_cluster"] = it["cluster"]
+                    state["suspects"][fp_a]["struct_drivers"] = ", ".join(it["top_drivers"])
+                    print(f"  >>> [E1.5 STRUCT ANOMALY] {it['label']} (score={it['anomaly_score']:.2f}, CL#{it['cluster']}): {', '.join(it['top_drivers'])}")
+        elif len(unsolved_elig) == 1 and file_cache[unsolved_elig[0]]["count"] >= 256:
+            fp_one = unsolved_elig[0]
+            sa_res = sa.analyze_intra_file_windows(file_cache[fp_one], window_size=128, step_size=128)
+            print(f"  [E1.5 STRUCTURE ASSISTANT] windows={len(sa_res['items'])} | clusters={sa_res['n_clusters']} | anomalies={sa_res['n_anomalies']} | shifts={len(sa_res.get('regime_shifts', []))}")
+            if sa_res["n_anomalies"] > 0:
+                top_w = max(sa_res["items"], key=lambda z: z["anomaly_score"])
+                state["suspects"].setdefault(fp_one, {"h1": 0.0, "hs": 0.0, "dmf": 0.0, "n": file_cache[fp_one]["count"]})
+                state["suspects"][fp_one]["struct_win_anoms"] = sa_res["n_anomalies"]
+                state["suspects"][fp_one]["struct_top_win"] = f"{top_w['label']} (score={top_w['anomaly_score']:.2f}: {', '.join(top_w['top_drivers'])})"
+                print(f"  >>> [E1.5 STRUCT WINDOW ANOMALY] {os.path.basename(fp_one)}: {sa_res['n_anomalies']} anomalous window(s) -> queued for Echelon 3!")
+        if sa_res is not None and args.html:
+            cl_html = os.path.splitext(args.html)[0] + "_clusters.html"
+            out_cl = sa.generate_structure_html_report(cl_html, sa_res)
+            print(f"  [E1.5 STRUCTURE ASSISTANT] Saved 2D PCA Cluster Map -> {out_cl}")
+        save_state(args.state, state)
+    except Exception:
+        pass
     print(f"[ECHELON 1 DONE] Solved so far: {len(state['solved'])}/{len(ordered_files)}")
 
     # ------------------------------------------------------------------
