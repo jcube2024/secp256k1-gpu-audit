@@ -1466,7 +1466,45 @@ def run_audit(
     print(f" Auto C-Divisor Audit: {csv_path}")
     print("================================================================================")
 
-    data = load_rsz_file(csv_path)
+    # Million-Scale Streaming Selector for large files (>= 10 MB, i.e. 50k - 2M+ rows):
+    # Scans ALL rows in ~3-8s (<200 MB RAM), selects optimal pools, solves immediately if hit,
+    # or exports a curated <=30,000-row working subset for downstream heavy solvers without OOM!
+    curated_tmp_csv = None
+    work_csv_path = csv_path
+    try:
+        fsize_mb = os.path.getsize(csv_path) / (1024.0 * 1024.0)
+        if fsize_mb >= 10.0:
+            import million_scale_selector as mss
+            import tempfile
+            print(f"[0/3] Large file detected ({fsize_mb:.1f} MB) -> running Million-Scale Streaming Selector...")
+            sel_holder: Dict = {}
+            ms_hit = mss.solve_million_scale_file(
+                csv_path, verify_secp_key, _run_gpu_xray_batch,
+                modulus=N_ORDER, curve="secp256k1", verbose=True, sel_out=sel_holder,
+            )
+            if ms_hit is not None:
+                d_ms, ms_tag, _ = ms_hit
+                pk = d_to_pubkey_hex(d_ms)
+                det = f"d_key  : 0x{d_ms:064x}\npubkey : {pk}\nMethod : {ms_tag}"
+                print(f"\n  >>> [HIT {ms_tag}] SOLVED!")
+                print(f"      d_key  : 0x{d_ms:064x}\n      pubkey : {pk}")
+                append_hit_log(out_log, csv_path, ms_tag, det)
+                return True
+            if sel_holder.get("count", 0) > 40_000:
+                fd_t, curated_tmp_csv = tempfile.mkstemp(prefix="secp_curated_", suffix=".csv")
+                os.close(fd_t)
+                n_exp = mss.export_selected_subset_csv(csv_path, sel_holder, curated_tmp_csv, max_total=30_000)
+                print(f"[0/3] Curated {n_exp:,} highest-priority signatures out of {sel_holder['count']:,} for deep audit.")
+                work_csv_path = curated_tmp_csv
+    except Exception as _ms_exc:
+        print(f"  [MILLION-SELECTOR WARNING] {_ms_exc}")
+
+    data = load_rsz_file(work_csv_path)
+    if curated_tmp_csv and os.path.exists(curated_tmp_csv):
+        try:
+            os.remove(curated_tmp_csv)
+        except OSError:
+            pass
     # Deduplicate exact identical (r, s, z) rows while preserving order
     seen_rsz = set()
     keep_idx = []
