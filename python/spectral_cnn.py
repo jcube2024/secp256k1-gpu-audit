@@ -215,8 +215,8 @@ class MultiScaleSpectralCNN:
 
     def __init__(self, seed: int = 42):
         rng = np.random.default_rng(seed)
-        self.c_out = 16
-        self.h_dim = 32
+        self.c_out = 8
+        self.h_dim = 16
         self.n_cls = 4
         # Branch 1 (kernel=3) & Branch 2 (kernel=7)
         self.w1 = (rng.normal(0.0, math.sqrt(2.0 / (8 * 3)), size=(self.c_out, 8, 3))).astype(np.float32)
@@ -263,13 +263,15 @@ class MultiScaleSpectralCNN:
             return probs
         return probs, (z1, col1, a1, idx1, z2, col2, a2, idx2, feat, h_pre, h_act)
 
-    def fit(self, X_p: np.ndarray, X_m: np.ndarray, Y: np.ndarray, epochs: int = 28, batch_size: int = 64, lr: float = 3e-3, wd: float = 1e-4, verbose: bool = True) -> Dict:
+    def fit(self, X_p: np.ndarray, X_m: np.ndarray, Y: np.ndarray, epochs: int = 28, batch_size: int = 64, lr: float = 3e-3, wd: float = 1.5e-2, verbose: bool = True, val_data: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None) -> Dict:
         n = len(Y)
         rng = np.random.default_rng(123)
         m_adam = {k: np.zeros_like(v) for k, v in self._params()}
         v_adam = {k: np.zeros_like(v) for k, v in self._params()}
         step = 0
         t0 = time.perf_counter()
+        best_vloss = 1e9
+        best_snap = None
 
         for ep in range(1, epochs + 1):
             perm = rng.permutation(n)
@@ -329,9 +331,21 @@ class MultiScaleSpectralCNN:
                     vh = v_adam[name] / (1.0 - 0.999 ** step)
                     param -= lr * mh / (np.sqrt(vh) + 1e-8)
 
+            if val_data is not None:
+                vp = self.forward(val_data[0], val_data[1], cache=False)
+                vloss = float(-np.mean(np.log(np.clip(vp[np.arange(len(val_data[2])), val_data[2]], 1e-7, 1.0))))
+                if vloss < best_vloss:
+                    best_vloss = vloss
+                    best_snap = {k: v.copy() for k, v in self._params()}
             if verbose and (ep == 1 or ep % 7 == 0 or ep == epochs):
-                print(f"  [1D-CNN] epoch {ep:02d}/{epochs} | loss={tot_loss/n:.4f} | acc={100.0*correct/n:.2f}%")
-        return {"elapsed_s": time.perf_counter() - t0, "train_acc": correct / float(n)}
+                v_str = f" | val_loss={vloss:.4f}" if val_data is not None else ""
+                print(f"  [1D-CNN] epoch {ep:02d}/{epochs} | loss={tot_loss/n:.4f} | acc={100.0*correct/n:.2f}%{v_str}")
+        if best_snap is not None:
+            self.w1, self.b1 = best_snap["w1"], best_snap["b1"]
+            self.w2, self.b2 = best_snap["w2"], best_snap["b2"]
+            self.w3, self.b3 = best_snap["w3"], best_snap["b3"]
+            self.w4, self.b4 = best_snap["w4"], best_snap["b4"]
+        return {"elapsed_s": time.perf_counter() - t0, "train_acc": correct / float(n), "best_vloss": best_vloss}
 
     def save(self, path: str = DEFAULT_WEIGHTS) -> str:
         np.savez(path, **{k: v for k, v in self._params()})
@@ -463,23 +477,26 @@ def main():
 
     print("=== MULTI-SCALE 1D-CNN SPECTRAL PATTERN DETECTOR ===")
     if args.train_gpu:
-        print("  [GPU-SBI] Generating 600+ REAL cuFFT 8x33 training & 120 holdout patches via build/gpu_dual_xray...")
-        Xp, Xm, Y = generate_real_gpu_xray_dataset(n_clean=90, n_weak_msb=70, n_drift=70, n_multimodal=70, seed=20261130)
-        Xp_val, Xm_val, Y_val = generate_real_gpu_xray_dataset(n_clean=24, n_weak_msb=12, n_drift=12, n_multimodal=12, seed=999999)
+        print("  [GPU-SBI] Generating regularized REAL cuFFT 8x33 training & holdout patches via build/gpu_dual_xray...")
+        Xp, Xm, Y = generate_real_gpu_xray_dataset(n_clean=45, n_weak_msb=35, n_drift=35, n_multimodal=35, seed=20261130)
+        Xp_val, Xm_val, Y_val = generate_real_gpu_xray_dataset(n_clean=20, n_weak_msb=10, n_drift=10, n_multimodal=10, seed=999999)
     else:
         Xp, Xm, Y = generate_synthetic_spectral_dataset(n_per_class=args.n_per_class, seed=20261130)
         Xp_val, Xm_val, Y_val = generate_synthetic_spectral_dataset(n_per_class=150, seed=999999)
 
     model = MultiScaleSpectralCNN(seed=42)
-    info = model.fit(Xp, Xm, Y, epochs=args.epochs, verbose=True)
+    info = model.fit(Xp, Xm, Y, epochs=args.epochs, wd=1.5e-2, verbose=True, val_data=(Xp_val, Xm_val, Y_val))
+    probs_tr = model.forward(Xp, Xm, cache=False)
+    tr_bin_acc = float(np.mean((probs_tr[:, 0] < 0.5) == (Y != 0)))
     probs_v = model.forward(Xp_val, Xm_val, cache=False)
     preds_v = np.argmax(probs_v, axis=1)
     val_acc = float(np.mean(preds_v == Y_val))
+    va_bin_acc = float(np.mean((probs_v[:, 0] < 0.5) == (Y_val != 0)))
     clean_mask = (Y_val == 0)
     clean_fp = int(np.sum((preds_v[clean_mask] != 0) & ((1.0 - probs_v[clean_mask, 0]) >= 0.90)))
     sig_mask = (Y_val != 0)
     sig_rec = float(np.mean((preds_v[sig_mask] != 0) & ((1.0 - probs_v[sig_mask, 0]) >= 0.90)))
-    print(f"  [HOLDOUT VAL] acc={100.0*val_acc:.2f}% | CLEAN FP@0.90={clean_fp}/{int(np.sum(clean_mask))} | SIGNAL Recall@0.90={100.0*sig_rec:.2f}% ({info['elapsed_s']:.2f}s)")
+    print(f"  [HOLDOUT VAL] 4-cls={100.0*val_acc:.1f}% | BIN train={100.0*tr_bin_acc:.1f}% vs val={100.0*va_bin_acc:.1f}% | CLEAN FP@0.90={clean_fp}/{int(np.sum(clean_mask))} | SIGNAL Recall@0.90={100.0*sig_rec:.1f}% ({info['elapsed_s']:.2f}s)")
     saved = model.save(args.out)
     print(f"  Saved weights -> {saved}")
 

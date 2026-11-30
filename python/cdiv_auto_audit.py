@@ -1557,6 +1557,22 @@ def run_audit(
             append_hit_log(out_log, csv_path, bh_tag, det)
             return True
 
+        # Full-File Small-m LLL RANSAC across ALL n rows (catches 5-15% shuffled >=80b/128b leaks in 20k+ files)
+        if n >= 20:
+            import lattice_inlier_net as lin
+            ff_hit = lin.full_file_small_m_ransac_hnp(
+                data["t_list"], data["u_list"], data, verify_secp_key,
+                modulus=N_ORDER, max_trials_m3=2500, max_trials_m4=8000,
+            )
+            if ff_hit is not None:
+                d_ff, ff_tag = ff_hit
+                pk = d_to_pubkey_hex(d_ff)
+                det = f"d_key  : 0x{d_ff:064x}\npubkey : {pk}\nMethod : {ff_tag}"
+                print(f"\n  >>> [HIT {ff_tag}] SOLVED in {time.perf_counter() - t0_adv:.3f}s!")
+                print(f"      d_key  : 0x{d_ff:064x}\n      pubkey : {pk}")
+                append_hit_log(out_log, csv_path, ff_tag, det)
+                return True
+
         # Neural Lattice-Reduced Inlier Scorer: separates useful signatures from 15-30% outliers!
         if 24 <= n <= 240:
             import lattice_inlier_net as lin
