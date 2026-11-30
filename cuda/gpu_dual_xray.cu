@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <chrono>
 #include <string>
 #include <vector>
@@ -371,6 +372,9 @@ int main(int argc, char **argv) {
 
         int max_h = job.max_h;
         int best_h = 1, best_bin = 0, h1_bin = 0;
+        int top_bins[4] = {0, 0, 0, 0};
+        double top_snrs[4] = {0.0, 0.0, 0.0, 0.0};
+        int n_top = 0;
         double best_snr = 0.0;
         double h1_snr = 0.0, h1_sub = 0.0;
 
@@ -430,26 +434,56 @@ int main(int argc, char **argv) {
             if (sub_bin < 0.0) sub_bin += (double)FFT_SIZE;
             if (sub_bin >= (double)FFT_SIZE) sub_bin -= (double)FFT_SIZE;
 
-            if (h == 1) { h1_snr = snr; h1_sub = sub_bin; h1_bin = gidx; }
-            printf("HARM %d SNR=%.3f PEAK_BIN=%d SUB_BIN=%.4f\n", h, snr, gidx, sub_bin);
-            // Export 33-bin spectral patch aligned at (h * h1_bin) for 1D-CNN Multi-Harmonic Pattern Detector
-            if (max_h >= 4 && h <= 8) {
-                int p_center = (int)(((long long)h * (long long)h1_bin) & (long long)FFT_MASK);
-                cufftComplex patch_c[33];
-                if (p_center >= 16 && p_center + 16 < FFT_SIZE) {
-                    cudaMemcpy(patch_c, d_buf + (p_center - 16), 33 * sizeof(cufftComplex), cudaMemcpyDeviceToHost);
-                } else {
-                    for (int pi = 0; pi < 33; pi++) {
-                        int idx_p = (p_center + pi - 16) & FFT_MASK;
-                        cudaMemcpy(&patch_c[pi], d_buf + idx_p, sizeof(cufftComplex), cudaMemcpyDeviceToHost);
+            if (h == 1) {
+                h1_snr = snr; h1_sub = sub_bin; h1_bin = gidx;
+                // Extract Top-4 distinct candidate peaks (>=64 bins apart) from block maxima at zero GPU cost
+                std::vector<std::pair<float, int>> blk_p(STATS_BLOCKS);
+                for (int b = 0; b < STATS_BLOCKS; b++) blk_p[b] = {h_bmax[b], h_bidx[b]};
+                std::sort(blk_p.begin(), blk_p.end(), [](const std::pair<float,int>& a, const std::pair<float,int>& b){ return a.first > b.first; });
+                n_top = 0;
+                for (int b = 0; b < STATS_BLOCKS && n_top < 4; b++) {
+                    int cbin = blk_p[b].second;
+                    bool far_ok = true;
+                    for (int t = 0; t < n_top; t++) {
+                        int d_b = abs(cbin - top_bins[t]);
+                        if (d_b > FFT_SIZE / 2) d_b = FFT_SIZE - d_b;
+                        if (d_b < 64) { far_ok = false; break; }
+                    }
+                    if (far_ok) {
+                        top_bins[n_top] = cbin;
+                        top_snrs[n_top] = (double)blk_p[b].first / rms;
+                        n_top++;
                     }
                 }
-                printf("PATCH_H %d", h);
-                for (int pi = 0; pi < 33; pi++) {
-                    double m_v = hypot((double)patch_c[pi].x, (double)patch_c[pi].y) / rms;
-                    printf(" %.3f", m_v);
+                if (max_h >= 4) {
+                    for (int t = 0; t < n_top; t++) {
+                        printf("CAND_BIN %d BIN=%d SNR=%.3f\n", t, top_bins[t], top_snrs[t]);
+                    }
                 }
-                printf("\n");
+            }
+            printf("HARM %d SNR=%.3f PEAK_BIN=%d SUB_BIN=%.4f\n", h, snr, gidx, sub_bin);
+            // Export 33-bin spectral patches aligned at (h * top_bins[c]) for Top-4 Multi-Peak 1D-CNN
+            if (max_h >= 4 && h <= 8) {
+                for (int c = 0; c < n_top; c++) {
+                    int p_center = (int)(((long long)h * (long long)top_bins[c]) & (long long)FFT_MASK);
+                    cufftComplex patch_c[33];
+                    if (p_center >= 16 && p_center + 16 < FFT_SIZE) {
+                        cudaMemcpy(patch_c, d_buf + (p_center - 16), 33 * sizeof(cufftComplex), cudaMemcpyDeviceToHost);
+                    } else {
+                        for (int pi = 0; pi < 33; pi++) {
+                            int idx_p = (p_center + pi - 16) & FFT_MASK;
+                            cudaMemcpy(&patch_c[pi], d_buf + idx_p, sizeof(cufftComplex), cudaMemcpyDeviceToHost);
+                        }
+                    }
+                    if (c == 0) {
+                        printf("PATCH_H %d", h);
+                        for (int pi = 0; pi < 33; pi++) printf(" %.3f", hypot((double)patch_c[pi].x, (double)patch_c[pi].y) / rms);
+                        printf("\n");
+                    }
+                    printf("PATCH_C %d %d", c, h);
+                    for (int pi = 0; pi < 33; pi++) printf(" %.3f", hypot((double)patch_c[pi].x, (double)patch_c[pi].y) / rms);
+                    printf("\n");
+                }
             }
             if (snr > best_snr) {
                 best_snr = snr;

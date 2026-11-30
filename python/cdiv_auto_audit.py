@@ -878,6 +878,16 @@ def _run_gpu_xray_batch(
             toks = ln.split()
             h_i = int(toks[1])
             out[cur_tag].setdefault("spec_patches", {})[h_i] = [float(x) for x in toks[2:35]]
+        elif cur_tag and ln.startswith("CAND_BIN "):
+            toks = ln.split()
+            c_id = int(toks[1])
+            c_bin = int(toks[2].split("=")[1])
+            c_snr = float(toks[3].split("=")[1])
+            out[cur_tag].setdefault("cand_bins", {})[c_id] = (c_bin, c_snr)
+        elif cur_tag and ln.startswith("PATCH_C "):
+            toks = ln.split()
+            c_id, h_i = int(toks[1]), int(toks[2])
+            out[cur_tag].setdefault("cand_patches", {}).setdefault(c_id, {})[h_i] = [float(x) for x in toks[3:36]]
         elif cur_tag and ln.startswith("HARM_SUM "):
             for tok in ln.split()[1:]:
                 if tok.startswith("SNR="):
@@ -1172,6 +1182,8 @@ def fast_gpu_dual_xray(
         "best_div": (best_div_name, best_div_snr),
         "h_snrs": h_snrs,
         "spec_patches": prim.get("spec_patches", {}),
+        "cand_bins": prim.get("cand_bins", {}),
+        "cand_patches": prim.get("cand_patches", {}),
         "ext_mode": ext_mode,
         "ext_snr": ext_snr,
         "h_snrs": h_snrs,
@@ -1723,35 +1735,42 @@ def run_audit(
             )
             print(f"  >>> [GREY-ZONE SUSPECT] Logged to {suspects_log}: {susp_det}")
             append_hit_log(suspects_log, csv_path, "GREY_ZONE_SUSPECT", susp_det)
-        # 1D-CNN Multi-Harmonic Spectral Pattern Detector + Prefix Peeling Verification on CLEAN/grey-zone spectra
-        if br["verdict"] == "CLEAN" and br.get("spec_patches"):
+        # 1D-CNN Multi-Harmonic Spectral Pattern Detector (Top-4 Multi-Peak!) + Prefix Peeling on CLEAN/grey-zone spectra
+        if br["verdict"] == "CLEAN" and (br.get("cand_patches") or br.get("spec_patches")):
             try:
                 import spectral_cnn as scnn
                 cnn = scnn.get_pretrained_spectral_cnn()
-                cnn_p = cnn.predict(
-                    br["spec_patches"], br.get("h_snrs", {}),
-                    br.get("dmf_snr", 0.0), br.get("ccf_deep_snr", 0.0), br.get("ccf_even_snr", 0.0),
-                    prob_thresh=0.90,
-                )
-                if cnn_p["signal"]:
-                    print(
-                        f"  >>> [1D-CNN SPECTRAL PATTERN] class={cnn_p['pred_class']} P(sig)={cnn_p['p_signal']:.3f} "
-                        f"(h1={br['snr_h1']:.2f}) -> verifying via Prefix Peeling + BKZ!"
+                c_patches = br.get("cand_patches") or {0: br["spec_patches"]}
+                c_bins = br.get("cand_bins") or {0: (int(round(br.get("sub_bin", 0.0))), br["snr_h1"])}
+                for cid in sorted(c_patches.keys()):
+                    c_bin, c_snr = c_bins.get(cid, (int(round(br.get("sub_bin", 0.0))), br["snr_h1"]))
+                    h_s_c = dict(br.get("h_snrs", {}))
+                    h_s_c[1] = c_snr
+                    cnn_p = cnn.predict(
+                        c_patches[cid], h_s_c,
+                        br.get("dmf_snr", 0.0), br.get("ccf_deep_snr", 0.0), br.get("ccf_even_snr", 0.0),
+                        prob_thresh=0.90,
                     )
-                    # Prefix Peeling: shift HNP by candidate d_approx prefix and try to peel + solve!
-                    d_peel, kb_peel = iterative_xray_peel_bits(data["t_list"], data["u_list"], br["d_approx"], n_extra_passes=1)
-                    cnn_res = auto_solve_msb_leak(data["t_list"], data["u_list"], d_approx=d_peel)
-                    if cnn_res is not None and verify_secp_key(cnn_res[0], data, 4):
-                        d_cn = cnn_res[0]
-                        det_cn = f"d_key  : 0x{d_cn:064x}\npubkey : {d_to_pubkey_hex(d_cn)}\nMethod : 1D_CNN_{cnn_p['pred_class']}_PEEL_{kb_peel}b"
-                        print(f"\n  >>> [HIT 1D-CNN + PREFIX PEELING] SOLVED!\n      d_key  : 0x{d_cn:064x}")
-                        append_hit_log(out_log, csv_path, f"1D_CNN_{cnn_p['pred_class']}", det_cn)
-                        return True
-                    if suspects_log:
-                        append_hit_log(
-                            suspects_log, csv_path, f"1D_CNN_{cnn_p['pred_class']}",
-                            f"P(sig)={cnn_p['p_signal']:.3f}, h1={br['snr_h1']:.2f}, d_prefix=0x{d_peel:064x}",
+                    if cnn_p["signal"]:
+                        d_cand0 = int(round((float(c_bin) / float(1 << 23)) * float(N_ORDER))) % N_ORDER
+                        print(
+                            f"  >>> [1D-CNN TOP-{cid+1} SPECTRAL PATTERN] class={cnn_p['pred_class']} P(sig)={cnn_p['p_signal']:.3f} "
+                            f"(cand#{cid} snr={c_snr:.2f}) -> verifying via Prefix Peeling + BKZ!"
                         )
+                        d_peel, kb_peel = iterative_xray_peel_bits(data["t_list"], data["u_list"], d_cand0, n_extra_passes=1)
+                        cnn_res = auto_solve_msb_leak(data["t_list"], data["u_list"], d_approx=d_peel)
+                        if cnn_res is not None and verify_secp_key(cnn_res[0], data, 4):
+                            d_cn = cnn_res[0]
+                            det_cn = f"d_key  : 0x{d_cn:064x}\npubkey : {d_to_pubkey_hex(d_cn)}\nMethod : 1D_CNN_TOP{cid+1}_{cnn_p['pred_class']}_PEEL_{kb_peel}b"
+                            print(f"\n  >>> [HIT 1D-CNN TOP-{cid+1} + PREFIX PEELING] SOLVED!\n      d_key  : 0x{d_cn:064x}")
+                            append_hit_log(out_log, csv_path, f"1D_CNN_TOP{cid+1}_{cnn_p['pred_class']}", det_cn)
+                            return True
+                        if suspects_log:
+                            append_hit_log(
+                                suspects_log, csv_path, f"1D_CNN_TOP{cid+1}_{cnn_p['pred_class']}",
+                                f"P(sig)={cnn_p['p_signal']:.3f}, cand_snr={c_snr:.2f}, d_prefix=0x{d_peel:064x}",
+                            )
+                        break
             except Exception:
                 pass
         # X63 Even/Odd Split-Half Spectral Cross-Coherence confirmation on grey-zone suspects
