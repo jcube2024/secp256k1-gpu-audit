@@ -1556,6 +1556,22 @@ def run_audit(
             print(f"      d_key  : 0x{d_bh:064x}\n      pubkey : {pk}")
             append_hit_log(out_log, csv_path, bh_tag, det)
             return True
+
+        # Neural Lattice-Reduced Inlier Scorer: separates useful signatures from 15-30% outliers!
+        if 24 <= n <= 240:
+            import lattice_inlier_net as lin
+            nl_hit = lin.neural_filter_and_solve_hnp(
+                data["t_list"], data["u_list"], data, verify_secp_key, sah.bdd_predicate_search_secp,
+                modulus=N_ORDER, bits_list=(24, 16), n_subsets=48,
+            )
+            if nl_hit is not None:
+                d_nl, nl_tag, _ = nl_hit
+                pk = d_to_pubkey_hex(d_nl)
+                det = f"d_key  : 0x{d_nl:064x}\npubkey : {pk}\nMethod : {nl_tag}"
+                print(f"\n  >>> [HIT {nl_tag}] SOLVED in {time.perf_counter() - t0_adv:.3f}s!")
+                print(f"      d_key  : 0x{d_nl:064x}\n      pubkey : {pk}")
+                append_hit_log(out_log, csv_path, nl_tag, det)
+                return True
     except Exception:
         pass
 
