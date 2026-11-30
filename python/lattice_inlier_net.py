@@ -590,7 +590,7 @@ def sieve_and_prune_cdivisors_hnp(
             B_eff = modulus >> eff_bits
             du_centered = [(u + (B_eff >> 1)) % modulus for u in du_l]
             feats, meta = extract_lattice_reduction_features(
-                dt_l, du_centered, modulus=modulus, est_bits=eff_bits, n_subsets=32, sub_m=sub_m, seed=31337 + anc
+                dt_l, du_centered, modulus=modulus, est_bits=eff_bits, n_subsets=96, sub_m=sub_m, seed=31337 + anc
             )
             if meta["min_qual"] >= 0.72:
                 continue

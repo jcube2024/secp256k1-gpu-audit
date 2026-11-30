@@ -1480,7 +1480,9 @@ def run_audit(
             sel_holder: Dict = {}
             ms_hit = mss.solve_million_scale_file(
                 csv_path, verify_secp_key, _run_gpu_xray_batch,
-                modulus=N_ORDER, curve="secp256k1", verbose=True, sel_out=sel_holder,
+                modulus=N_ORDER, curve="secp256k1",
+                deep_45bit=(dead_zone or ultra_xray),
+                verbose=True, sel_out=sel_holder,
             )
             if ms_hit is not None:
                 d_ms, ms_tag, _ = ms_hit

@@ -626,6 +626,7 @@ def solve_million_scale_file(
     curve: str = "secp256k1",
     max_trials_m3: int = 2500,
     max_trials_m4: int = 8000,
+    deep_45bit: bool = False,
     verbose: bool = True,
     sel_out: Optional[Dict] = None,
 ) -> Optional[Tuple[int, str, Dict]]:
@@ -734,10 +735,31 @@ def solve_million_scale_file(
                     )
                     if d_ref is not None:
                         return d_ref, f"MILLION_{pname}_3PASS_CENTRIFUGE_LLL(snr={cent['snr']:.2f})", sel
+        # 2d. Fast Neural C-Divisor Sieve + 3-Pass Centrifuge for contaminated pools (15-30% outliers + unknown r0!)
+        if sub["count"] >= 48:
+            def _simple_bdd(M, m_eq, W_d, W_t, d_a, dat, vf):
+                for row in M:
+                    w = int(row[m_eq + 1])
+                    if abs(w) == W_t:
+                        sgn = 1 if w > 0 else -1
+                        if int(row[m_eq]) % W_d == 0:
+                            d_c = (d_a + sgn * (int(row[m_eq]) // W_d)) % modulus
+                            if d_c != 0 and vf(d_c, dat, 4):
+                                return d_c
+                return None
+
+            c_hit = lin.sieve_and_prune_cdivisors_hnp(
+                sub["t_list"], sub["u_list"], sub, verify_fn, _simple_bdd,
+                divisors=[1000000, 1048576, 65536, 86400, 10000, 4096, 3600, 1000],
+                modulus=modulus,
+            )
+            if c_hit is not None:
+                return c_hit[0], f"MILLION_{pname}_{c_hit[3]}", sel
 
     # 3. S4: Stratified Full-File Pool ->
-    #    (a) Global GPU 4-8b MSB + 14-Divisor C-Catalog (~1.2s on GPU!)
-    #    (b) Full-File m=3..4 RANSAC across 20,000 stratified rows (catches 5-15% shuffled >=80b/128b leaks!)
+    #    (a) Global GPU 5-8b MSB + 11-Divisor C-Catalog (~10s on GPU!)
+    #    (b) Optional Deep 4.5-bit MSB GPU scan (m=115, beta=28, 256 subsets) when `deep_45bit=True`
+    #    (c) Full-File m=3..4 RANSAC across 20,000 stratified rows (catches 5-15% shuffled >=80b/128b leaks!)
     strat_sub = materialize_rows_from_offsets(
         csv_path, offsets, sel["stratified_indices"], modulus=modulus, curve=curve
     )
@@ -751,6 +773,24 @@ def solve_million_scale_file(
         )
         if g_hit is not None:
             return g_hit[0], f"MILLION_S4_GLOBAL_{g_hit[1]}(full_n={n})", sel
+        if deep_45bit and strat_sub["count"] >= 500:
+            step_d = max(1, strat_sub["count"] // 1000)
+            d_t = strat_sub["t_list"][::step_d][:1000]
+            d_u = strat_sub["u_list"][::step_d][:1000]
+            if verbose:
+                print(f"  [GPU-DEEP-4.5b] Running m=115 beta=28 (256 subsets) over {len(d_t)} stratified sigs...")
+            r_d = xray_batch_fn([("MSB_DEEP_45b", d_t, d_u, 256, 8, 28, 2, 115)]).get("MSB_DEEP_45b", {})
+            s1 = float(r_d.get("h_snrs", {}).get(1, 0.0))
+            sdmf = float(r_d.get("dmf_snr", 0.0))
+            if max(s1, sdmf) >= 5.4:
+                sb = float(r_d.get("sub_bins", {}).get(1, 0.0)) if s1 >= sdmf else float(r_d.get("dmf_sub", 0.0))
+                d_init = int(round((sb / float(1 << 23)) * float(modulus))) % modulus
+                d_rec = _peel_and_bkz_recover(
+                    d_t[:240], d_u[:240], strat_sub, verify_fn, xray_batch_fn,
+                    d_init=d_init, modulus=modulus, C_div=1, is_diff=False,
+                )
+                if d_rec is not None:
+                    return d_rec, f"MILLION_S4_DEEP_45b_MSB(snr={max(s1, sdmf):.2f}, full_n={n})", sel
     if strat_sub["count"] >= 12:
         hit_s4 = lin.full_file_small_m_ransac_hnp(
             strat_sub["t_list"], strat_sub["u_list"], strat_sub, verify_fn,
