@@ -370,7 +370,7 @@ int main(int argc, char **argv) {
         cudaMemcpy(d_pairs, h_pairs.data(), (size_t)n_pairs * sizeof(DualPair), cudaMemcpyHostToDevice);
 
         int max_h = job.max_h;
-        int best_h = 1, best_bin = 0;
+        int best_h = 1, best_bin = 0, h1_bin = 0;
         double best_snr = 0.0;
         double h1_snr = 0.0, h1_sub = 0.0;
 
@@ -430,8 +430,27 @@ int main(int argc, char **argv) {
             if (sub_bin < 0.0) sub_bin += (double)FFT_SIZE;
             if (sub_bin >= (double)FFT_SIZE) sub_bin -= (double)FFT_SIZE;
 
-            if (h == 1) { h1_snr = snr; h1_sub = sub_bin; }
+            if (h == 1) { h1_snr = snr; h1_sub = sub_bin; h1_bin = gidx; }
             printf("HARM %d SNR=%.3f PEAK_BIN=%d SUB_BIN=%.4f\n", h, snr, gidx, sub_bin);
+            // Export 33-bin spectral patch aligned at (h * h1_bin) for 1D-CNN Multi-Harmonic Pattern Detector
+            if (max_h >= 4 && h <= 8) {
+                int p_center = (int)(((long long)h * (long long)h1_bin) & (long long)FFT_MASK);
+                cufftComplex patch_c[33];
+                if (p_center >= 16 && p_center + 16 < FFT_SIZE) {
+                    cudaMemcpy(patch_c, d_buf + (p_center - 16), 33 * sizeof(cufftComplex), cudaMemcpyDeviceToHost);
+                } else {
+                    for (int pi = 0; pi < 33; pi++) {
+                        int idx_p = (p_center + pi - 16) & FFT_MASK;
+                        cudaMemcpy(&patch_c[pi], d_buf + idx_p, sizeof(cufftComplex), cudaMemcpyDeviceToHost);
+                    }
+                }
+                printf("PATCH_H %d", h);
+                for (int pi = 0; pi < 33; pi++) {
+                    double m_v = hypot((double)patch_c[pi].x, (double)patch_c[pi].y) / rms;
+                    printf(" %.3f", m_v);
+                }
+                printf("\n");
+            }
             if (snr > best_snr) {
                 best_snr = snr;
                 best_h = h;
