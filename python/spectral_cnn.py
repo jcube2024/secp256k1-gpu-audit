@@ -463,9 +463,9 @@ def main():
 
     print("=== MULTI-SCALE 1D-CNN SPECTRAL PATTERN DETECTOR ===")
     if args.train_gpu:
-        print("  [GPU-SBI] Generating REAL cuFFT 8x33 training & holdout patches via build/gpu_dual_xray...")
-        Xp, Xm, Y = generate_real_gpu_xray_dataset(n_clean=36, n_weak_msb=28, n_drift=28, n_multimodal=28, seed=20261130)
-        Xp_val, Xm_val, Y_val = generate_real_gpu_xray_dataset(n_clean=12, n_weak_msb=8, n_drift=8, n_multimodal=8, seed=999999)
+        print("  [GPU-SBI] Generating 600+ REAL cuFFT 8x33 training & 120 holdout patches via build/gpu_dual_xray...")
+        Xp, Xm, Y = generate_real_gpu_xray_dataset(n_clean=90, n_weak_msb=70, n_drift=70, n_multimodal=70, seed=20261130)
+        Xp_val, Xm_val, Y_val = generate_real_gpu_xray_dataset(n_clean=24, n_weak_msb=12, n_drift=12, n_multimodal=12, seed=999999)
     else:
         Xp, Xm, Y = generate_synthetic_spectral_dataset(n_per_class=args.n_per_class, seed=20261130)
         Xp_val, Xm_val, Y_val = generate_synthetic_spectral_dataset(n_per_class=150, seed=999999)

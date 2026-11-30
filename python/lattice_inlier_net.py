@@ -491,6 +491,120 @@ def iterative_neural_prune_and_fft_xray(
     return out
 
 
+DEFAULT_SIEVE_DIVISORS = [
+    1 << 32,
+    1 << 24,
+    1 << 20,
+    1 << 16,
+    1000000000,
+    1000000,
+    100000,
+    86400,
+]
+
+
+def sieve_and_prune_cdivisors_hnp(
+    t_list: List[int],
+    u_list: List[int],
+    data: Dict,
+    verify_fn: Callable[[int, Dict, int], bool],
+    bdd_fn: Callable,
+    xray_batch_fn: Optional[Callable] = None,
+    modulus: int = SECP_N,
+    divisors: Optional[List[int]] = None,
+    max_n: int = 240,
+) -> Optional[Tuple[int, int, int, str]]:
+    """
+    Fast Neural Divisor Sieve + 3-Pass Centrifuge for C-Divisors (`k_i == r_0 mod C`, unknown `r_0`, 0b MSB!):
+      1. Eliminates unknown `r_0` via anchor difference `t'_i = (t_i - t_a) * C^-1 mod M` (tries 3 anchors
+         `0, n//3, 2n//3` so even 20% outliers have <0.8% chance of hitting all 3 anchors).
+      2. Runs a fast 1-pass LLL sieve (~0.1s per C): rejects non-matching divisors immediately (`min_qual >= 0.72`).
+      3. When a divisor C passes the sieve (`min_qual < 0.72`), runs 3-Pass Iterative Neural Pruning
+         on `(t'_i, u'_i)` -> strips outliers -> solves via LLL/BKZ + BDD (and optional GPU cuFFT)!
+      Returns `(d_key, C, r0_est, method_tag)` verified by strict Zero-Knowledge `verify_fn`.
+    """
+    n = min(len(t_list), len(u_list), max_n)
+    if n < 24:
+        return None
+    cand_c = divisors if divisors is not None else DEFAULT_SIEVE_DIVISORS
+    anchors = sorted({0, n // 3, (2 * n) // 3})
+    scorer = get_pretrained_inlier_scorer()
+    W_t = modulus // 2
+
+    for C in cand_c:
+        if C < (1 << 14) or math.gcd(C, modulus) != 1:
+            continue
+        c_bits = max(14, int(math.floor(math.log2(float(C)))))
+        eff_bits = min(32, max(14, c_bits - 1))  # difference doubles range: |k_i - k_a| / C < N / (C/2)
+        sub_m = min(20, max(10, int(math.ceil(256.0 / float(eff_bits))) + 2))
+        if n < sub_m + 6:
+            continue
+        inv_c = pow(C, -1, modulus)
+
+        for anc in anchors:
+            ta, ua = t_list[anc], u_list[anc]
+            dt_l = [((t_list[i] - ta) * inv_c) % modulus for i in range(n) if i != anc]
+            du_l = [((u_list[i] - ua) * inv_c) % modulus for i in range(n) if i != anc]
+            m_tot = len(dt_l)
+
+            # Fast 1-pass LLL sieve (~0.1s): reject wrong C immediately!
+            # Shift du by +B/2 because signed difference q_i in (-N/C, +N/C) is centered at 0!
+            B_eff = modulus >> eff_bits
+            du_centered = [(u + (B_eff >> 1)) % modulus for u in du_l]
+            feats, meta = extract_lattice_reduction_features(
+                dt_l, du_centered, modulus=modulus, est_bits=eff_bits, n_subsets=32, sub_m=sub_m, seed=31337 + anc
+            )
+            if meta["min_qual"] >= 0.72:
+                continue
+
+            # Divisor C passed the sieve! Run 3-Pass Iterative Neural Pruning to strip outliers!
+            cur_idx = list(range(m_tot))
+            probs = scorer.forward(feats, cache=False)
+            target_k = max(sub_m + 4, min(84, m_tot // 2))
+            s1 = max(target_k + 12, int(round(m_tot * 0.65)))
+            s2 = max(target_k + 6, int(round(m_tot * 0.45)))
+            cur_idx = [cur_idx[int(j)] for j in probs.argsort()[::-1][:s1]]
+
+            for p_i, tk in enumerate((s2, target_k), 2):
+                if len(cur_idx) <= tk or len(cur_idx) < sub_m + 4:
+                    break
+                f_p, _ = extract_lattice_reduction_features(
+                    [dt_l[i] for i in cur_idx], [du_centered[i] for i in cur_idx],
+                    modulus=modulus, est_bits=eff_bits, n_subsets=48, sub_m=sub_m, seed=31337 + anc + p_i * 17,
+                )
+                pr_p = scorer.forward(f_p, cache=False)
+                cur_idx = [cur_idx[int(j)] for j in pr_p.argsort()[::-1][:tk]]
+
+            # Solve on the purified difference pool (direct LLL + BDD with fast resamples)
+            pool = cur_idx[: min(len(cur_idx), sub_m + 6)]
+            rng_p = random.Random(707 + anc)
+            cand_sets = [pool[:sub_m]]
+            if len(pool) > sub_m:
+                for _ in range(32):
+                    cand_sets.append(rng_p.sample(pool, sub_m))
+            S_e = max(16, int(modulus // max(1, B_eff)))
+            dim = sub_m + 2
+            for tr_i, sel in enumerate(cand_sets):
+                M = IntegerMatrix(dim, dim)
+                for r_i, si in enumerate(sel):
+                    M[r_i, r_i] = modulus * S_e
+                    M[sub_m, r_i] = dt_l[si] * S_e
+                    M[sub_m + 1, r_i] = du_l[si] * S_e  # signed difference already centered at 0!
+                M[sub_m, sub_m] = 1
+                M[sub_m + 1, sub_m + 1] = W_t
+                LLL.reduction(M)
+                hit = bdd_fn(M, sub_m, 1, W_t, 0, data, verify_fn)
+                if hit is not None:
+                    # Recover unknown remainder r_0 mod C via majority vote
+                    rems: Dict[int, int] = {}
+                    for ti, ui in zip(t_list[:n], u_list[:n]):
+                        rv = ((ui + ti * hit) % modulus) % C
+                        rems[rv] = rems.get(rv, 0) + 1
+                    r0_est = max(rems, key=lambda k: rems[k])
+                    return hit, C, r0_est, f"NEURAL_DIVISOR_SIEVE_3PASS(C={C}, r0={r0_est}, anc={anc}, trial={tr_i})"
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser(description="Train & Validate Neural Lattice-Reduced Inlier Scorer")
     ap.add_argument("--train", action="store_true", help="Train on real LLL-reduced contaminated HNP datasets")

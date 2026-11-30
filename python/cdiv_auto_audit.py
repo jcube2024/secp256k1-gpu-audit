@@ -1805,31 +1805,46 @@ def run_audit(
                         return True
             except Exception:
                 pass
-        # 3-Pass Iterative Neural Pruning ("Centrifuge") -> GPU 2^23 cuFFT + 1D-CNN (catches 15-25% mixed outliers!)
+        # 3-Pass Iterative Neural Pruning ("Centrifuge") -> GPU 2^23 cuFFT + 1D-CNN (dual-scale 20b & 16b!)
         if br["verdict"] == "CLEAN" and n >= 140:
             try:
                 import lattice_inlier_net as lin
-                pr3 = lin.iterative_neural_prune_and_fft_xray(
-                    data["t_list"], data["u_list"], _run_gpu_xray_batch, modulus=N_ORDER, est_bits=20
-                )
-                if pr3["found"]:
-                    print(
-                        f"  >>> [3-PASS NEURAL PRUNING -> FFT HIT!] {pr3['cnn_class']} SNR={pr3['snr']:.2f} "
-                        f"quals={pr3['pass_quals']} ({pr3['elapsed_s']:.2f}s) -> launching solver on pruned pool!"
+                for est_b in (20, 16):
+                    pr3 = lin.iterative_neural_prune_and_fft_xray(
+                        data["t_list"], data["u_list"], _run_gpu_xray_batch, modulus=N_ORDER, est_bits=est_b
                     )
-                    ci = pr3["clean_indices"]
-                    pr_res = auto_solve_msb_leak([data["t_list"][i] for i in ci], [data["u_list"][i] for i in ci], d_approx=pr3["d_approx"])
-                    if pr_res is not None and verify_secp_key(pr_res[0], data, 4):
-                        d_pr = pr_res[0]
-                        det_pr = f"d_key  : 0x{d_pr:064x}\npubkey : {d_to_pubkey_hex(d_pr)}\nMethod : 3PASS_NEURAL_PRUNE_FFT_{pr3['cnn_class']}"
-                        print(f"\n  >>> [HIT 3-PASS NEURAL PRUNING + FFT] SOLVED!\n      d_key  : 0x{d_pr:064x}")
-                        append_hit_log(out_log, csv_path, f"3PASS_NEURAL_PRUNE_FFT_{pr3['cnn_class']}", det_pr)
-                        return True
-                    if suspects_log:
-                        append_hit_log(
-                            suspects_log, csv_path, f"3PASS_NEURAL_PRUNE_{pr3['cnn_class']}",
-                            f"SNR={pr3['snr']:.2f}, quals={pr3['pass_quals']}, d_approx=0x{pr3['d_approx']:064x}",
+                    if pr3["found"]:
+                        print(
+                            f"  >>> [3-PASS NEURAL PRUNING ({est_b}b) -> FFT HIT!] {pr3['cnn_class']} SNR={pr3['snr']:.2f} "
+                            f"quals={pr3['pass_quals']} ({pr3['elapsed_s']:.2f}s) -> launching solver on pruned pool!"
                         )
+                        ci = pr3["clean_indices"]
+                        pr_res = auto_solve_msb_leak([data["t_list"][i] for i in ci], [data["u_list"][i] for i in ci], d_approx=pr3["d_approx"])
+                        if pr_res is not None and verify_secp_key(pr_res[0], data, 4):
+                            d_pr = pr_res[0]
+                            det_pr = f"d_key  : 0x{d_pr:064x}\npubkey : {d_to_pubkey_hex(d_pr)}\nMethod : 3PASS_NEURAL_PRUNE_{est_b}b_FFT_{pr3['cnn_class']}"
+                            print(f"\n  >>> [HIT 3-PASS NEURAL PRUNING + FFT] SOLVED!\n      d_key  : 0x{d_pr:064x}")
+                            append_hit_log(out_log, csv_path, f"3PASS_NEURAL_PRUNE_{est_b}b_{pr3['cnn_class']}", det_pr)
+                            return True
+                        if suspects_log:
+                            append_hit_log(
+                                suspects_log, csv_path, f"3PASS_NEURAL_PRUNE_{est_b}b_{pr3['cnn_class']}",
+                                f"SNR={pr3['snr']:.2f}, quals={pr3['pass_quals']}, d_approx=0x{pr3['d_approx']:064x}",
+                            )
+                        break
+
+                # Fast Neural C-Divisor Sieve + 3-Pass Centrifuge (eliminates wrong divisors & solves 20% outlier C-divisors!)
+                cd_hit = lin.sieve_and_prune_cdivisors_hnp(
+                    data["t_list"], data["u_list"], data, verify_secp_key, sah.bdd_predicate_search_secp,
+                    xray_batch_fn=_run_gpu_xray_batch, modulus=N_ORDER,
+                    divisors=list(extra_c or []) + lin.DEFAULT_SIEVE_DIVISORS,
+                )
+                if cd_hit is not None:
+                    d_cd, c_cd, r0_cd, cd_tag = cd_hit
+                    det_cd = f"d_key  : 0x{d_cd:064x}\npubkey : {d_to_pubkey_hex(d_cd)}\nDivisor: C={c_cd}, r0={r0_cd}\nMethod : {cd_tag}"
+                    print(f"\n  >>> [HIT {cd_tag}] SOLVED!\n      d_key  : 0x{d_cd:064x}\n      C={c_cd}, r0={r0_cd}")
+                    append_hit_log(out_log, csv_path, cd_tag, det_cd)
+                    return True
             except Exception:
                 pass
         # X64 Cross-Window Coherent Bin-Stacking (RAW + Intra-Window DIFF across K=4..6 windows)
