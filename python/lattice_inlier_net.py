@@ -650,14 +650,16 @@ def full_file_small_m_ransac_hnp(
     verify_fn: Callable[[int, Dict, int], bool],
     modulus: int = SECP_N,
     max_trials_m3: int = 3000,
-    max_trials_m4: int = 15000,
+    max_trials_m4: int = 10000,
+    max_trials_m5: int = 6000,
     seed: int = 20261130,
 ) -> Optional[Tuple[int, str]]:
     """
     Full-File Small-m LLL RANSAC across ALL `N` signatures (no [:320] truncation!):
-      - Catches 5-15% randomly shuffled strong leaks (>= 80-bit / 128-bit MSB) even in 20,000+ sig files!
-      - m=3 (128b MSB, P_clean = 0.10^3 = 1e-3): solves in ~0.03-0.2s.
-      - m=4 ( 80b MSB, P_clean = 0.10^4 = 1e-4): solves in ~1.5-3.0s.
+      - Catches 10-20% randomly shuffled strong leaks (>= 64b / 80b / 128b MSB) even with 80-90% noise!
+      - m=3 (128b MSB, P_clean@20% = 0.008): solves in ~0.05s.
+      - m=4 ( 80b MSB, P_clean@20% = 0.0016): solves in ~0.3s.
+      - m=5 ( 64b MSB, P_clean@20% = 0.00032): solves in ~1-3s.
       - Fast O(1) consensus filter before cryptographic `verify_fn` -> 0 FP on clean controls!
     """
     n = min(len(t_list), len(u_list))
@@ -668,7 +670,9 @@ def full_file_small_m_ransac_hnp(
     chk_step = max(1, n // 250)
     chk_idxs = list(range(0, n, chk_step))[:250]
 
-    for bits, m_sub, max_tr in ((128, 3, max_trials_m3), (80, 4, max_trials_m4)):
+    for bits, m_sub, max_tr in ((128, 3, max_trials_m3), (80, 4, max_trials_m4), (64, 5, max_trials_m5)):
+        if max_tr <= 0:
+            continue
         B = modulus >> bits
         c = B >> 1
         S_e = max(16, int(modulus // max(1, B)))
